@@ -1,15 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:get/get.dart';
 import 'package:intl/intl.dart';
+import 'package:niya_equb/features/member/payments/presentation/widgets/payment_progress_bar.dart';
 import 'package:niya_equb/core/config/app_theme.dart';
 import 'package:niya_equb/core/config/app_color.dart';
 import 'package:niya_equb/core/service/payments/dashen_superapp.dart';
 import 'package:niya_equb/core/service/payments/payment_bridge.dart';
+import 'package:niya_equb/core/service/payments/web_checkout_bridge.dart';
 import 'package:niya_equb/features/member/packages/data/repository/ekub_packages_repository.dart';
 import 'package:niya_equb/features/member/packages/state/equb_detail_bloc.dart';
 import 'package:niya_equb/features/member/packages/state/equb_detail_event.dart';
@@ -119,6 +122,13 @@ class _EqubDetailScreenState extends State<EqubDetailScreen>
     context.read<EqubDetailBloc>().add(EqubDetailLoadEvent(widget.groupId));
     _applyInitialDrawState();
 
+    // Card payments (phone only): find out now whether this phone pays by
+    // card, so Pay goes straight to the checkout without waiting on the
+    // server. Does nothing on web.
+    CardCheckout.prefetch(
+      context.read<EqubDetailBloc>().repository.fetchPaymentProviders,
+    );
+
     final resume = widget.awaitReference;
     if (resume != null && resume.isNotEmpty) {
       context.read<EqubDetailBloc>().add(
@@ -209,6 +219,693 @@ class _EqubDetailScreenState extends State<EqubDetailScreen>
     context.read<EqubDetailBloc>().add(const EqubDetailSettlementSeenEvent());
   }
 
+  /// A card payment on the phone (EthSwitch).
+  ///
+  /// EthSwitch's page opens in the app's own payment screen, and the member
+  /// comes straight back here: the screen closes itself the moment EthSwitch
+  /// sends them back, and this screen then says what the bank decided. Never
+  /// reached on web, where isWebCheckout() is always false.
+  Future<void> _payByCard(PaymentSession session) async {
+    final bloc = context.read<EqubDetailBloc>();
+    final repository = bloc.repository;
+    final ids = session.paymentIds;
+    final theme = Theme.of(context);
+
+    // What is being paid, for the payment screen's bar: "ETB 315.00".
+    final order = session.orderPayload;
+    final amount = double.tryParse(order['amount']?.toString() ?? '');
+    final currency = order['currency']?.toString() ?? 'ETB';
+    final shownAmount = amount == null
+        ? ''
+        : '$currency ${NumberFormat('#,##0.00').format(amount)}';
+
+    final end = await CardCheckoutFlow.run(
+      orderPayload: order,
+      color: theme.appBarTheme.backgroundColor ?? NiyaPalette.maroon,
+      texts: CardCheckoutTexts(
+        title: 'payment_secure_title'.tr,
+        subtitle: 'payment_secure_subtitle'.tr,
+        amount: shownAmount,
+        confirming: 'payment_confirming_banner'.tr,
+        leaveTitle: 'payment_leave_title'.tr,
+        leaveBody: 'payment_leave_body'.tr,
+        leave: 'payment_leave'.tr,
+        stay: 'payment_stay'.tr,
+        back: 'payment_back'.tr,
+        loadFailed: 'payment_page_failed'.tr,
+        retry: 'payment_try_again'.tr,
+      ),
+      // The backstop: should the server learn the answer some other way, the
+      // page is closed for the member. Reading the contribution is also what
+      // makes the server ask EthSwitch.
+      checkSettled: ids.isEmpty
+          ? null
+          : () async {
+              final status = await repository.contributionStatus(ids.first);
+              return status != null && status != 'pending';
+            },
+    );
+
+    // Back in the app, so the breadcrumb has done its job.
+    PreferencesService.clearPaymentReturn();
+
+    if (!mounted || bloc.isClosed) return;
+    SystemChannels.textInput.invokeMethod('TextInput.hide');
+
+    switch (end) {
+      case CardCheckoutEnd.decided:
+        // EthSwitch has decided. The watch says which, usually at once: the
+        // server asked EthSwitch before the page could close.
+        bloc.add(
+          EqubDetailAwaitSettlementEvent(
+            groupId: widget.groupId,
+            reference: session.reference,
+          ),
+        );
+      case CardCheckoutEnd.closed:
+        // Left without paying, almost always. Watched silently all the same:
+        // had the payment gone through just before the page closed, the
+        // member is told the moment the bank confirms it, and nothing is said
+        // otherwise.
+        bloc.add(
+          EqubDetailAwaitSettlementEvent(
+            groupId: widget.groupId,
+            reference: session.reference,
+            quietIfUnresolved: true,
+            silent: true,
+          ),
+        );
+      case CardCheckoutEnd.failed:
+        bloc.add(EqubDetailLoadEvent(widget.groupId, isSilent: true));
+        Get.rawSnackbar(
+          message: 'payment_page_failed'.tr,
+          backgroundColor: NiyaPalette.danger,
+          duration: const Duration(seconds: 4),
+        );
+    }
+  }
+
+  /// A Hijra Bank payment on the phone (USSD push).
+  ///
+  /// The server has already asked Hijra to send a PIN prompt to the payer's
+  /// phone. Nothing is paid here: this only shows "check your phone" and asks
+  /// the server every few seconds how the contribution stands, which is also
+  /// what makes the server ask Hijra. When the server has the answer the sheet
+  /// closes and the watch below says whether the bank took the payment.
+  ///
+  /// A member who closes it early is watched silently, exactly like a card
+  /// page closed early: approving the prompt afterwards is still picked up.
+  Future<void> _payByUssdPush(PaymentSession session) async {
+    final bloc = context.read<EqubDetailBloc>();
+    final repository = bloc.repository;
+    final ids = session.paymentIds;
+    final order = session.orderPayload;
+
+    final phone = order['phone']?.toString() ?? '';
+    final amount = double.tryParse(order['amount']?.toString() ?? '');
+    final currency = order['currency']?.toString() ?? 'ETB';
+    final shownAmount = amount == null
+        ? ''
+        : '$currency ${NumberFormat('#,##0.00').format(amount)}';
+    final waitSeconds =
+        int.tryParse(order['expires_in_seconds']?.toString() ?? '') ?? 600;
+
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final deadline = DateTime.now().add(Duration(seconds: waitSeconds + 60));
+    var open = true;
+    var decided = false;
+    var asking = false;
+    Timer? poll;
+
+    void closeSheet() {
+      if (!open) return;
+      open = false;
+      if (navigator.mounted && navigator.canPop()) navigator.pop();
+    }
+
+    if (ids.isNotEmpty) {
+      poll = Timer.periodic(const Duration(seconds: 4), (_) async {
+        if (!open || asking) return;
+        if (DateTime.now().isAfter(deadline)) {
+          closeSheet();
+          return;
+        }
+        asking = true;
+        try {
+          final status = await repository.contributionStatus(ids.first);
+          if (status != null && status != 'pending') {
+            decided = true;
+            closeSheet();
+          }
+        } catch (e) {
+          logger('UssdPush: settlement check failed: $e');
+        } finally {
+          asking = false;
+        }
+      });
+    }
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      useRootNavigator: true,
+      builder: (ctx) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: Text('ussd_push_title'.tr, textAlign: TextAlign.center),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.phonelink_ring_rounded,
+                size: 48.r,
+                color: NiyaPalette.maroon,
+              ),
+              SizedBox(height: 16.h),
+              Text(
+                'ussd_push_body'.trParams({
+                  'phone': phone,
+                  'amount': shownAmount,
+                }),
+                textAlign: TextAlign.center,
+              ),
+              SizedBox(height: 20.h),
+              const LinearProgressIndicator(),
+              SizedBox(height: 8.h),
+              Text(
+                'ussd_push_waiting'.tr,
+                textAlign: TextAlign.center,
+                style: Theme.of(ctx).textTheme.bodySmall,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: closeSheet,
+              child: Text('ussd_push_close'.tr),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    open = false;
+    poll?.cancel();
+
+    // Back on the Equb screen, so the breadcrumb has done its job.
+    PreferencesService.clearPaymentReturn();
+
+    if (!mounted || bloc.isClosed) return;
+
+    bloc.add(
+      EqubDetailAwaitSettlementEvent(
+        groupId: widget.groupId,
+        reference: session.reference,
+        quietIfUnresolved: !decided,
+        silent: !decided,
+      ),
+    );
+  }
+
+  /// A CBE Mobile Banking payment on the phone (bill reference).
+  ///
+  /// The server has opened a 10-digit code for this contribution. Nothing is
+  /// paid here: the member opens the CBE app, chooses Pay for -> Niya and
+  /// enters the code, and CBE tells the server. This shows the code and asks
+  /// the server every few seconds how the contribution stands; when CBE has
+  /// paid it the sheet closes and the watch below says so.
+  ///
+  /// A member who closes it to pay later is watched silently: paying the code
+  /// afterwards is still picked up, and the row updates on its own.
+  Future<void> _payByBillReference(PaymentSession session) async {
+    final bloc = context.read<EqubDetailBloc>();
+    final repository = bloc.repository;
+    final ids = session.paymentIds;
+    final order = session.orderPayload;
+
+    final code = (order['reference'] ?? session.reference).toString();
+    final amount = double.tryParse(order['amount']?.toString() ?? '');
+    final currency = order['currency']?.toString() ?? 'ETB';
+    final shownAmount = amount == null
+        ? ''
+        : '$currency ${NumberFormat('#,##0.00').format(amount)}';
+    final validHours =
+        ((int.tryParse(order['expires_in_seconds']?.toString() ?? '') ??
+                    86400) /
+                3600)
+            .round();
+
+    final navigator = Navigator.of(context, rootNavigator: true);
+    var open = true;
+    var decided = false;
+    var asking = false;
+    Timer? poll;
+
+    void closeSheet() {
+      if (!open) return;
+      open = false;
+      if (navigator.mounted && navigator.canPop()) navigator.pop();
+    }
+
+    if (ids.isNotEmpty) {
+      poll = Timer.periodic(const Duration(seconds: 5), (_) async {
+        if (!open || asking) return;
+        asking = true;
+        try {
+          final status = await repository.contributionStatus(ids.first);
+          if (status != null && status != 'pending') {
+            decided = true;
+            closeSheet();
+          }
+        } catch (e) {
+          logger('CbePay: settlement check failed: $e');
+        } finally {
+          asking = false;
+        }
+      });
+    }
+
+    // CBE's purple, and the green a copied code turns.
+    const cbePurple = Color(0xFF5B2C83);
+    const copiedGreen = Color(0xFF1E9E5A);
+    var copied = false;
+
+    Widget step(BuildContext ctx, String number, String text) => Padding(
+      padding: EdgeInsets.only(bottom: 10.h),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 24.r,
+            height: 24.r,
+            alignment: Alignment.center,
+            decoration: const BoxDecoration(
+              color: cbePurple,
+              shape: BoxShape.circle,
+            ),
+            child: Text(
+              number,
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 12.sp,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+          SizedBox(width: 12.w),
+          Expanded(
+            child: Padding(
+              padding: EdgeInsets.only(top: 2.h),
+              child: Text(
+                text,
+                style: Theme.of(ctx).textTheme.bodyMedium?.copyWith(
+                  fontSize: 13.5.sp,
+                  height: 1.35,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      useRootNavigator: true,
+      builder: (ctx) => PopScope(
+        canPop: false,
+        child: StatefulBuilder(
+          builder: (ctx, setLocal) {
+            final theme = Theme.of(ctx);
+            final isDark = theme.brightness == Brightness.dark;
+            final muted = theme.textTheme.bodySmall?.color?.withValues(
+              alpha: 0.75,
+            );
+
+            return Dialog(
+              insetPadding: EdgeInsets.symmetric(
+                horizontal: 22.w,
+                vertical: 24.h,
+              ),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(24.r),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // Header: CBE's logo, the title and the amount.
+                    Container(
+                      padding: EdgeInsets.fromLTRB(20.w, 22.h, 20.w, 18.h),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            cbePurple.withValues(alpha: isDark ? 0.30 : 0.10),
+                            cbePurple.withValues(alpha: 0.0),
+                          ],
+                        ),
+                      ),
+                      child: Column(
+                        children: [
+                          Container(
+                            width: 68.r,
+                            height: 68.r,
+                            padding: EdgeInsets.all(6.r),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(18.r),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: cbePurple.withValues(alpha: 0.18),
+                                  blurRadius: 16,
+                                  offset: const Offset(0, 6),
+                                ),
+                              ],
+                            ),
+                            child: Image.asset(
+                              'assets/images/banks/cbe.png',
+                              fit: BoxFit.contain,
+                              errorBuilder: (_, __, ___) => Center(
+                                child: Text(
+                                  'CBE',
+                                  style: TextStyle(
+                                    color: cbePurple,
+                                    fontSize: 18.sp,
+                                    fontWeight: FontWeight.w900,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          SizedBox(height: 14.h),
+                          Text(
+                            _trOr('cbe_pay_title', 'Pay with CBE Mobile Banking'),
+                            textAlign: TextAlign.center,
+                            style: theme.textTheme.titleLarge?.copyWith(
+                              fontSize: 19.sp,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          if (shownAmount.isNotEmpty) ...[
+                            SizedBox(height: 10.h),
+                            Container(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 14.w,
+                                vertical: 6.h,
+                              ),
+                              decoration: BoxDecoration(
+                                color: cbePurple.withValues(alpha: 0.10),
+                                borderRadius: BorderRadius.circular(99),
+                              ),
+                              child: Text(
+                                shownAmount,
+                                style: TextStyle(
+                                  color: isDark ? Colors.white : cbePurple,
+                                  fontSize: 16.sp,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(20.w, 4.h, 20.w, 8.h),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            _trOr('cbe_pay_code_label', 'Your payment code'),
+                            textAlign: TextAlign.center,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              fontWeight: FontWeight.w600,
+                              color: muted,
+                            ),
+                          ),
+                          SizedBox(height: 8.h),
+
+                          // The code. Tapping copies it and turns the box
+                          // green with a tick, so the member can see it took.
+                          Material(
+                            color: Colors.transparent,
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(14.r),
+                              onTap: () {
+                                Clipboard.setData(ClipboardData(text: code));
+                                HapticFeedback.lightImpact();
+                                setLocal(() => copied = true);
+                              },
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 250),
+                                curve: Curves.easeOut,
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: 14.w,
+                                  vertical: 14.h,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: copied
+                                      ? copiedGreen.withValues(alpha: 0.12)
+                                      : (isDark
+                                            ? Colors.white.withValues(alpha: 0.06)
+                                            : const Color(0xFFF3F3F5)),
+                                  borderRadius: BorderRadius.circular(14.r),
+                                  border: Border.all(
+                                    width: 1.5,
+                                    color: copied
+                                        ? copiedGreen
+                                        : (isDark
+                                              ? Colors.white24
+                                              : const Color(0xFFDADADF)),
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Flexible(
+                                      child: FittedBox(
+                                        fit: BoxFit.scaleDown,
+                                        child: Text(
+                                          code,
+                                          style: TextStyle(
+                                            fontSize: 27.sp,
+                                            fontWeight: FontWeight.w900,
+                                            letterSpacing: 2.5,
+                                            color: copied ? copiedGreen : null,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    SizedBox(width: 10.w),
+                                    Icon(
+                                      Icons.copy_rounded,
+                                      size: 20.sp,
+                                      color: copied ? copiedGreen : muted,
+                                    ),
+                                    AnimatedSwitcher(
+                                      duration: const Duration(milliseconds: 250),
+                                      transitionBuilder: (child, animation) =>
+                                          ScaleTransition(
+                                            scale: animation,
+                                            child: child,
+                                          ),
+                                      child: copied
+                                          ? Padding(
+                                              key: const ValueKey('copied'),
+                                              padding: EdgeInsets.only(
+                                                left: 6.w,
+                                              ),
+                                              child: Icon(
+                                                Icons.check_circle_rounded,
+                                                size: 20.sp,
+                                                color: copiedGreen,
+                                              ),
+                                            )
+                                          : const SizedBox.shrink(
+                                              key: ValueKey('idle'),
+                                            ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          SizedBox(height: 6.h),
+                          AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 200),
+                            child: Text(
+                              copied
+                                  ? _trOr('cbe_pay_copied', 'Code copied')
+                                  : _trOr('cbe_pay_tap_copy', 'Tap the code to copy it'),
+                              key: ValueKey(copied),
+                              textAlign: TextAlign.center,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: copied ? copiedGreen : muted,
+                                fontWeight: copied
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          SizedBox(height: 16.h),
+
+                          // How to pay.
+                          Container(
+                            padding: EdgeInsets.fromLTRB(14.w, 14.h, 14.w, 4.h),
+                            decoration: BoxDecoration(
+                              color: cbePurple.withValues(
+                                alpha: isDark ? 0.16 : 0.05,
+                              ),
+                              borderRadius: BorderRadius.circular(14.r),
+                            ),
+                            child: Column(
+                              children: [
+                                step(ctx, '1', _trOr('cbe_pay_step1', 'Open the CBE Mobile Banking app.')),
+                                step(ctx, '2', _trOr('cbe_pay_step2', 'Go to Pay for, then choose Niya.')),
+                                step(
+                                  ctx,
+                                  '3',
+                                  _trOr(
+                                    'cbe_pay_step3',
+                                    'Enter the code above, check the amount, and pay.',
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          SizedBox(height: 10.h),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(Icons.schedule_rounded, size: 14.sp, color: muted),
+                              SizedBox(width: 6.w),
+                              Flexible(
+                                child: Text(
+                                  _trOr(
+                                    'cbe_pay_valid',
+                                    'Valid for @hours hours. You can close this and pay later.',
+                                  ).replaceAll('@hours', '$validHours'),
+                                  textAlign: TextAlign.center,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: muted,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          SizedBox(height: 16.h),
+
+                          // Waiting for CBE.
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              SizedBox(
+                                width: 14.r,
+                                height: 14.r,
+                                child: const CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: cbePurple,
+                                ),
+                              ),
+                              SizedBox(width: 10.w),
+                              Flexible(
+                                child: Text(
+                                  _trOr(
+                                    'cbe_pay_waiting',
+                                    'Waiting for CBE to confirm your payment…',
+                                  ),
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          SizedBox(height: 16.h),
+                          SizedBox(
+                            height: 46.h,
+                            child: OutlinedButton(
+                              onPressed: closeSheet,
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: isDark ? Colors.white : cbePurple,
+                                side: BorderSide(
+                                  color: cbePurple.withValues(alpha: 0.5),
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(12.r),
+                                ),
+                              ),
+                              child: Text(
+                                _trOr('cbe_pay_close', 'Close'),
+                                style: const TextStyle(fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                          ),
+                          SizedBox(height: 8.h),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+
+    open = false;
+    poll?.cancel();
+
+    // Back on the Equb screen, so the breadcrumb has done its job.
+    PreferencesService.clearPaymentReturn();
+
+    if (!mounted || bloc.isClosed) return;
+
+    bloc.add(
+      EqubDetailAwaitSettlementEvent(
+        groupId: widget.groupId,
+        reference: session.reference,
+        quietIfUnresolved: !decided,
+        silent: !decided,
+      ),
+    );
+  }
+
+  /// Opens the Dashen SuperApp (or its store page when it is not installed)
+  /// and reloads this Equb once the member is back, so a payment made there
+  /// shows without a manual refresh.
+  Future<void> _openDashenSuperApp(EqubDetailBloc bloc) async {
+    final opened = await DashenSuperApp.openOrInstall();
+
+    if (!opened) {
+      Get.rawSnackbar(
+        message: _trOr(
+          'dashen_open_failed',
+          'Could not open the Dashen SuperApp. Please open it yourself.',
+        ),
+        backgroundColor: NiyaPalette.danger,
+      );
+      return;
+    }
+
+    late final AppLifecycleListener listener;
+    listener = AppLifecycleListener(
+      onResume: () {
+        listener.dispose();
+        if (!bloc.isClosed) {
+          bloc.add(EqubDetailLoadEvent(widget.groupId, isSilent: true));
+        }
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final appColors = colors(context);
@@ -260,6 +957,28 @@ class _EqubDetailScreenState extends State<EqubDetailScreen>
             groupId: widget.groupId,
             reference: state.session.reference,
           );
+
+          // A Hijra Bank payment (USSD push, phone only): the bank sends a PIN
+          // prompt to the member's phone, and this screen waits for the answer.
+          // Never true on web.
+          if (isUssdPush(state.session.client)) {
+            unawaited(_payByUssdPush(state.session));
+            return;
+          }
+
+          // CBE Mobile Banking (bill reference, phone only): show the member
+          // the code to pay in the CBE app, and wait for CBE. Never true on web.
+          if (isBillReference(state.session.client)) {
+            unawaited(_payByBillReference(state.session));
+            return;
+          }
+
+          // A card payment (EthSwitch, phone only) has a payment screen of its
+          // own and comes back here by itself. Never true on web.
+          if (isWebCheckout(state.session.client)) {
+            unawaited(_payByCard(state.session));
+            return;
+          }
 
           Get.to(
             () => PaymentWebViewScreen(
@@ -340,8 +1059,22 @@ class _EqubDetailScreenState extends State<EqubDetailScreen>
 
           final bloc = context.read<EqubDetailBloc>();
 
-          pickPaymentBank(context, state.banks).then((bank) {
+          pickPaymentBank(
+            context,
+            state.banks,
+            // Phone app: the Dashen SuperApp is offered below the banks.
+            offerDashenSuperApp: !kIsWeb,
+          ).then((bank) {
             if (bank == null) return;
+
+            // Dashen SuperApp: no order is created here. Close the
+            // confirmation and open the SuperApp, where Niya runs as a mini
+            // app and the member pays. The Equb reloads when they come back.
+            if (isDashenSuperAppOption(bank)) {
+              if (context.mounted) Navigator.of(context).pop();
+              unawaited(_openDashenSuperApp(bloc));
+              return;
+            }
 
             final pending = state.pendingEvent;
             if (pending is EqubDetailInitiateBatchPaymentEvent) {
@@ -363,6 +1096,20 @@ class _EqubDetailScreenState extends State<EqubDetailScreen>
           Get.rawSnackbar(
             message: state.failure.errorMessage,
             backgroundColor: NiyaPalette.danger,
+          );
+        } else if (state is EqubDetailLeaveSuccess && state.pending) {
+          // A leave request was sent. Close the dialog and stay on this Equb,
+          // which now shows "pending" instead of Pay and the calendar.
+          Get.back();
+          context.read<EqubDetailBloc>().add(
+            EqubDetailLoadEvent(widget.groupId, isSilent: true),
+          );
+          Get.rawSnackbar(
+            message: state.message?.isNotEmpty == true
+                ? state.message!
+                : _trOr('leave_request_sent', 'Your request to leave has been sent for approval.'),
+            backgroundColor: NiyaPalette.success,
+            duration: const Duration(seconds: 5),
           );
         } else if (state is EqubDetailLeaveSuccess) {
           // Close confirmation dialog
@@ -454,11 +1201,18 @@ class _EqubDetailScreenState extends State<EqubDetailScreen>
                 body: TabBarView(
                   controller: _tabController,
                   children: [
-                    _PaymentTab(
-                      group: state.group,
-                      payments: state.payments,
-                      schedule: state.schedule,
-                    ),
+                    // While a leave request waits for an admin there is
+                    // nothing to pay: the calendar gives way to the request.
+                    if (state.group.myMembership?.isLeavePending == true)
+                      _LeavePendingPanel(
+                        request: state.group.myMembership!.leaveRequest!,
+                      )
+                    else
+                      _PaymentTab(
+                        group: state.group,
+                        payments: state.payments,
+                        schedule: state.schedule,
+                      ),
                     _HistoryTab(payments: state.payments),
                     _DrawTab(
                       draws: state.draws,
@@ -478,6 +1232,17 @@ class _EqubDetailScreenState extends State<EqubDetailScreen>
 
             final membership = state.group.myMembership;
             if (membership == null) return const SizedBox.shrink();
+
+            // Leave request waiting for an admin: no Pay, no Leave — just
+            // where it stands.
+            if (membership.isLeavePending) {
+              return SafeArea(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(16.w, 8.h, 16.w, 16.h),
+                  child: _LeavePendingBar(request: membership.leaveRequest!),
+                ),
+              );
+            }
 
             // Whether leaving is allowed. The server decides when it has an
             // opinion; see EqubMembership.canLeaveEqub for the fallback.
@@ -511,6 +1276,10 @@ class _EqubDetailScreenState extends State<EqubDetailScreen>
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    if (membership.leaveRequest?.isRejected == true) ...[
+                      _LeaveRejectedNote(note: membership.leaveRequest!.adminNote),
+                      SizedBox(height: 10.h),
+                    ],
                     if (showObligation) ...[
                       _WinnerObligationBanner(
                         remaining: membership.remainingAmount ?? 0,
@@ -544,7 +1313,7 @@ class _EqubDetailScreenState extends State<EqubDetailScreen>
                     if (canLeave)
                       TextButton(
                         onPressed: () =>
-                            _showLeaveConfirmation(context, membership.id!),
+                            _showLeaveConfirmation(context, membership),
                         style: TextButton.styleFrom(
                           minimumSize: Size(double.infinity, 46.h),
                           padding: EdgeInsets.symmetric(vertical: 12.h),
@@ -588,7 +1357,6 @@ class _EqubDetailScreenState extends State<EqubDetailScreen>
     final membership = group.myMembership;
     // Never a day that has gone by. See EqubMembership.upcomingDrawDate.
     final nextDraw = membership?.upcomingDrawDate;
-    final rate = state.exchangeRate;
 
     return Container(
       padding: EdgeInsets.symmetric(horizontal: 16.r, vertical: 14.r),
@@ -674,8 +1442,7 @@ class _EqubDetailScreenState extends State<EqubDetailScreen>
                             ),
                             SizedBox(width: 6.w),
                             // Flexible, and the date scaled down rather than
-                            // clipped: this chip shares the row with the
-                            // conversion-rate card on a narrow phone.
+                            // clipped on a narrow phone.
                             Flexible(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -715,93 +1482,15 @@ class _EqubDetailScreenState extends State<EqubDetailScreen>
                   ],
                 ),
               ),
-              SizedBox(width: 12.w),
-              Column(
-                children: [
-                  SizedBox(height: 4.h),
-                  Container(
-                    padding: EdgeInsets.symmetric(horizontal: 10.w, vertical: 10.h),
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [
-                          appColors.buttonColor ?? AppStaticColor.primary,
-                          (appColors.buttonColor ?? AppStaticColor.primary)
-                              .withValues(alpha: 0.85),
-                        ],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      ),
-                      borderRadius: BorderRadius.circular(18.r),
-                      boxShadow: [
-                        BoxShadow(
-                          color: (appColors.buttonColor ?? AppStaticColor.primary)
-                              .withValues(alpha: 0.3),
-                          blurRadius: 15,
-                          offset: const Offset(0, 5),
-                        ),
-                      ],
-                    ),
-                    child: Column(
-                      children: [
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.insights_rounded,
-                              color: Colors.white.withValues(alpha: 0.9),
-                              size: 14.sp,
-                            ),
-                            SizedBox(width: 6.w),
-                            CustomText(
-                              title: 'Conversion Rate'.tr,
-                              fontSize: 10.sp,
-                              fontWeight: FontWeight.w700,
-                              textColor: Colors.white.withValues(alpha: 0.9),
-                            ),
-                          ],
-                        ),
-                        SizedBox(height: 6.h),
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.baseline,
-                          textBaseline: TextBaseline.alphabetic,
-                          children: [
-                            CustomText(
-                              title: '1 USD ≈ ',
-                              fontSize: 10.sp,
-                              fontWeight: FontWeight.w600,
-                              textColor: Colors.white.withValues(alpha: 0.8),
-                            ),
-                            CustomText(
-                              // Set by an admin at Exchange Rate in the admin
-                              // panel. A dash rather than a built-in figure
-                              // when it cannot be read: a stale rate shown as
-                              // current is worse than none.
-                              title: rate != null
-                                  ? NumberFormat('#,##0.00').format(rate)
-                                  : '—',
-                              fontSize: 15.sp,
-                              fontWeight: FontWeight.w900,
-                              textColor: Colors.white,
-                            ),
-                            CustomText(
-                              title: ' ETB',
-                              fontSize: 10.sp,
-                              fontWeight: FontWeight.w700,
-                              textColor: Colors.white.withValues(alpha: 0.9),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
             ],
           ),
           if (membership != null) ...[
             SizedBox(height: 16.h),
             _buildProgressSection(group, appColors),
+            // Rounds paid, overdue and next due for the member's own place —
+            // the same bar the home card shows.
+            SizedBox(height: 14.h),
+            PaymentProgressBar(membership: membership, compact: false),
           ],
         ],
       ),
@@ -970,13 +1659,17 @@ class _EqubDetailScreenState extends State<EqubDetailScreen>
   /// The phrase follows the app language — an Amharic user types the Amharic
   /// words, an Afaan Oromoo user types theirs — so nobody is asked to copy
   /// characters off an English keyboard they aren't using.
-  void _showLeaveConfirmation(BuildContext context, int membershipId) {
+  void _showLeaveConfirmation(BuildContext context, EqubMembership membership) {
     showDialog(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => BlocProvider.value(
         value: context.read<EqubDetailBloc>(),
-        child: _LeaveConfirmationDialog(membershipId: membershipId),
+        child: _LeaveConfirmationDialog(
+          membershipId: membership.id!,
+          needsApproval: membership.leaveNeedsApproval,
+          preview: membership.leavePreview,
+        ),
       ),
     );
   }
@@ -1053,7 +1746,18 @@ class _WinnerObligationBanner extends StatelessWidget {
 class _LeaveConfirmationDialog extends StatefulWidget {
   final int membershipId;
 
-  const _LeaveConfirmationDialog({required this.membershipId});
+  /// Money has been paid in, so this sends a request for an admin to approve
+  /// rather than leaving at once.
+  final bool needsApproval;
+
+  /// Paid, company fee and refund, as the server works them out.
+  final LeavePreview? preview;
+
+  const _LeaveConfirmationDialog({
+    required this.membershipId,
+    this.needsApproval = false,
+    this.preview,
+  });
 
   @override
   State<_LeaveConfirmationDialog> createState() =>
@@ -1125,12 +1829,21 @@ class _LeaveConfirmationDialogState extends State<_LeaveConfirmationDialog> {
               ),
               SizedBox(height: 12.h),
               CustomText(
-                title: "leave_confirmation_message".tr,
+                title: widget.needsApproval
+                    ? _trOr(
+                        'leave_request_message',
+                        'Your request goes to Niya for approval. Until it is approved this Equb shows as pending, and you will not be asked to pay.',
+                      )
+                    : "leave_confirmation_message".tr,
                 fontSize: 14.sp,
                 fontWeight: FontWeight.w500,
                 textAlign: TextAlign.center,
                 textColor: appColors.bodyTextSmallColor,
               ),
+              if (widget.needsApproval && widget.preview != null) ...[
+                SizedBox(height: 16.h),
+                _RefundBreakdown(preview: widget.preview!),
+              ],
               SizedBox(height: 20.h),
 
               // The phrase, shown as something to copy rather than as prose.
@@ -1240,7 +1953,9 @@ class _LeaveConfirmationDialogState extends State<_LeaveConfirmationDialog> {
                       builder: (context, state) {
                         final isLoading = state is EqubDetailLeaveLoading;
                         return RoundedButton(
-                          label: "leave".tr,
+                          label: widget.needsApproval
+                              ? _trOr('leave_send_request', 'Send request')
+                              : "leave".tr,
                           submitting: isLoading,
                           // Stays inert until the phrase matches, so the
                           // action can't happen by reflex.
@@ -2137,7 +2852,55 @@ void _showPaymentConfirmationDialog(
   // inside the Dashen SuperApp, where Niya runs as a mini app. So the member
   // is sent there, rather than this creating an order nothing on the phone
   // can pay. The mini app has a working bridge and carries on below.
+  //
+  // UNLESS the server offers this phone a card checkout (EthSwitch). Then the
+  // phone takes the payment itself and carries on below as the mini app does:
+  // the order is created, and the listener above opens EthSwitch's page in
+  // the app's own payment screen. The Equb screen asks the server about this
+  // as it opens (CardCheckout.prefetch), so the answer is normally already
+  // here. Never reached on web, where supportedOnThisPlatform is true.
+  String? cardSlug;
+
   if (!PaymentBridges.supportedOnThisPlatform) {
+    final card = CardCheckout.offeredNow;
+
+    if (card == null) {
+      // Not known yet. Ask, then come back through here: refresh() always
+      // leaves an answer cached, so this cannot loop.
+      //
+      // A spinner while asking, so a tap on Pay never looks like it did
+      // nothing on a slow connection. Capped at 15 seconds: past that the
+      // answer is treated as "no card checkout" and the Dashen sheet shows.
+      final bloc = context.read<EqubDetailBloc>();
+      final navigator = Navigator.of(context, rootNavigator: true);
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        useRootNavigator: true,
+        builder: (_) => const Center(child: CircularProgressIndicator()),
+      );
+
+      CardCheckout.refresh(bloc.repository.fetchPaymentProviders)
+          .timeout(const Duration(seconds: 15), onTimeout: CardCheckout.giveUp)
+          .then((_) {
+        if (navigator.canPop()) navigator.pop();
+        if (context.mounted) {
+          _showPaymentConfirmationDialog(
+            context,
+            requestedDay,
+            group,
+            appColors,
+            schedule,
+          );
+        }
+      });
+      return;
+    }
+
+    cardSlug = card ? CardCheckout.cardSlug : null;
+  }
+
+  if (!PaymentBridges.supportedOnThisPlatform && cardSlug == null) {
     final bloc = context.read<EqubDetailBloc>();
     final current = bloc.state;
     final groupId = current is EqubDetailSuccess ? current.groupId : null;
@@ -2156,20 +2919,61 @@ void _showPaymentConfirmationDialog(
     return;
   }
 
+  // Paying by card: get the payment page's engine ready while the member
+  // reads the confirmation, so the checkout opens without a pause.
+  if (cardSlug != null) unawaited(CardCheckoutFlow.warmUp());
+
   final held = places.where((m) => m.isResponsibilitySeat).toList();
   final total = owed.total;
   final money = NumberFormat('#,##0');
 
+  // SEVERAL DAYS IN ONE PAYMENT.
+  //
+  // The day above is always paid. Any other open day can be added — day 1,
+  // day 2 and day 7, say — and the whole lot goes to the bank as one charge
+  // (the server makes one contribution per place per day, tied together by
+  // one reference). Only days on which exactly the same places still owe are
+  // offered, so the total shown is the total charged.
+  final mainKey = _scheduleDayKey(day);
+  final placeIds = places.map((m) => m.id).toSet();
+  final ordered = [...schedule]..sort((a, b) => a.dueDate.compareTo(b.dueDate));
+  final extraDays = <DateTime>[];
+  for (final s in ordered) {
+    if (s.status == PaymentScheduleStatus.paid ||
+        s.status == PaymentScheduleStatus.pending) {
+      continue;
+    }
+    final key = _scheduleDayKey(s.dueDate);
+    if (key.compareTo(mainKey) <= 0) continue;
+    final o = _roundStillOwed(group, s.dueDate);
+    if (o.places.length != places.length ||
+        !o.places.every((m) => placeIds.contains(m.id))) {
+      continue;
+    }
+    extraDays.add(s.dueDate);
+    if (extraDays.length >= 30) break;
+  }
+  final behindKeys = {for (final r in behind) _scheduleDayKey(r.dueDate)};
+  final selectedDays = <String>{mainKey};
+  final roundsCtrl = TextEditingController(text: '1');
+
   showDialog(
     context: context,
     builder: (ctx) {
+      return StatefulBuilder(
+        builder: (ctx, setDialogState) {
+      final dayCount = selectedDays.length;
+      final grandTotal = total * dayCount;
+      final sortedDays = selectedDays.toList()..sort();
       return BlocProvider.value(
         value: context.read<EqubDetailBloc>(),
         child: Dialog(
           backgroundColor: Colors.transparent,
           elevation: 0,
+          // Narrow side margins: the day picker needs the width.
+          insetPadding: EdgeInsets.symmetric(horizontal: 10.w, vertical: 24.h),
           child: Container(
-            padding: EdgeInsets.all(24.r),
+            padding: EdgeInsets.fromLTRB(14.w, 20.h, 14.w, 16.h),
             decoration: BoxDecoration(
               color: appColors.accentColor,
               borderRadius: BorderRadius.circular(32.r),
@@ -2190,19 +2994,6 @@ void _showPaymentConfirmationDialog(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Container(
-                    padding: EdgeInsets.all(16.r),
-                    decoration: BoxDecoration(
-                      color: appColors.primaryColor!.withValues(alpha: 0.1),
-                      shape: BoxShape.circle,
-                    ),
-                    child: Icon(
-                      Icons.account_balance_wallet_rounded,
-                      color: appColors.primaryColor,
-                      size: 40.r,
-                    ),
-                  ),
-                  SizedBox(height: 20.h),
                   CustomText(
                     title: 'payment_confirmation'.tr,
                     fontSize: 20.sp,
@@ -2212,7 +3003,7 @@ void _showPaymentConfirmationDialog(
                   SizedBox(height: 12.h),
                   CustomText(
                     title:
-                        '${'confirm_payment_msg'.tr} ${money.format(total)} ETB?',
+                        '${'confirm_payment_msg'.tr} ${money.format(grandTotal)} ETB?',
                     fontSize: 14.sp,
                     fontWeight: FontWeight.w500,
                     textColor: appColors.bodyTextColor,
@@ -2242,9 +3033,11 @@ void _showPaymentConfirmationDialog(
                         SizedBox(width: 6.w),
                         Flexible(
                           child: CustomText(
-                            title: 'pay_for_date'.trParams({
-                              'date': DateFormat('EEE, MMM d, yyyy').format(day),
-                            }),
+                            title: dayCount > 1
+                                ? '$dayCount ${'days'.tr}: ${sortedDays.map((k) => DateFormat('MMM d').format(DateTime.parse(k))).join(', ')}'
+                                : 'pay_for_date'.trParams({
+                                    'date': DateFormat('EEE, MMM d, yyyy').format(day),
+                                  }),
                             fontSize: 13.sp,
                             fontWeight: FontWeight.w800,
                             textColor: appColors.titleTextColor,
@@ -2286,6 +3079,19 @@ void _showPaymentConfirmationDialog(
                           ),
                         ],
                       ),
+                    ),
+                  ],
+
+                  if (extraDays.isNotEmpty) ...[
+                    SizedBox(height: 16.h),
+                    _MultiDayPicker(
+                      mainDay: day,
+                      extraDays: extraDays,
+                      overdueKeys: behindKeys,
+                      selected: selectedDays,
+                      perDay: total,
+                      roundsController: roundsCtrl,
+                      onChanged: () => setDialogState(() {}),
                     ),
                   ],
 
@@ -2421,6 +3227,20 @@ void _showPaymentConfirmationDialog(
                                         .map((m) => m.id!)
                                         .toList(growable: false),
                                     paymentDate: dateStr,
+                                    // Several days in one charge when the
+                                    // member ticked more than one.
+                                    paymentDates:
+                                        dayCount > 1 ? sortedDays : null,
+                                    // The card checkout's bank when this is
+                                    // a phone paying by card, so the bloc
+                                    // need not fetch the bank list again.
+                                    // Null on web, as it always was.
+                                    //
+                                    // Phone: left unset, so the bloc asks
+                                    // the member — the sheet offers the
+                                    // EthSwitch checkout and the Dashen
+                                    // SuperApp side by side.
+                                    provider: kIsWeb ? cardSlug : null,
                                   ),
                                 );
                               },
@@ -2442,8 +3262,389 @@ void _showPaymentConfirmationDialog(
           ),
         ),
       );
+        },
+      );
     },
+  ).whenComplete(
+    // After the closing animation, so the field is gone before its
+    // controller is.
+    () => Future<void>.delayed(const Duration(milliseconds: 500), roundsCtrl.dispose),
   );
+}
+
+/// "Pay more days at once" — inside the payment confirmation.
+///
+/// Two ways to choose, kept in step with each other:
+///   * type (or step) HOW MANY days to pay: the oldest open days are taken in
+///     order, starting with the day that has to be paid first;
+///   * or tap individual days on the strip to add or drop them.
+/// Overdue days are marked in red. The total underneath is what is charged.
+class _MultiDayPicker extends StatelessWidget {
+  final DateTime mainDay;
+  final List<DateTime> extraDays;
+  final Set<String> overdueKeys;
+  final Set<String> selected;
+  final double perDay;
+  final TextEditingController roundsController;
+  final VoidCallback onChanged;
+
+  const _MultiDayPicker({
+    required this.mainDay,
+    required this.extraDays,
+    required this.overdueKeys,
+    required this.selected,
+    required this.perDay,
+    required this.roundsController,
+    required this.onChanged,
+  });
+
+  int get _max => extraDays.length + 1;
+
+  List<DateTime> get _allDays => [mainDay, ...extraDays];
+
+  /// Select the first [n] open days, oldest first.
+  void _takeFirst(int n, {bool syncField = true}) {
+    final count = n.clamp(1, _max);
+    selected
+      ..clear()
+      ..addAll(_allDays.take(count).map(_scheduleDayKey));
+    if (syncField) _syncField();
+    onChanged();
+  }
+
+  void _syncField() {
+    final text = '${selected.length}';
+    if (roundsController.text != text) {
+      roundsController.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+    }
+  }
+
+  void _toggle(String key, bool locked) {
+    if (locked) return;
+    if (!selected.remove(key)) selected.add(key);
+    _syncField();
+    onChanged();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final skin = niya(context);
+    final money = NumberFormat('#,##0');
+    final count = selected.length;
+    final mainKey = _scheduleDayKey(mainDay);
+    final overdueOpen = _allDays.where((d) => overdueKeys.contains(_scheduleDayKey(d))).length;
+
+    Widget preset(String label, int n, {IconData? icon, Color? tint}) {
+      final active = count == n &&
+          _allDays.take(n).every((d) => selected.contains(_scheduleDayKey(d)));
+      final color = tint ?? skin.accent;
+      return InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: () => _takeFirst(n),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          padding: EdgeInsets.symmetric(horizontal: 12.w, vertical: 7.h),
+          decoration: BoxDecoration(
+            color: active ? color : color.withValues(alpha: 0.08),
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: color.withValues(alpha: active ? 1 : 0.35)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (icon != null) ...[
+                Icon(icon, size: 13.sp, color: active ? Colors.white : color),
+                SizedBox(width: 4.w),
+              ],
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11.5.sp,
+                  fontWeight: FontWeight.w700,
+                  color: active ? Colors.white : color,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    Widget stepButton(IconData icon, VoidCallback? onTap) => Material(
+          color: skin.accent.withValues(alpha: onTap == null ? 0.05 : 0.12),
+          borderRadius: BorderRadius.circular(12.r),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12.r),
+            onTap: onTap,
+            child: SizedBox(
+              width: 42.r,
+              height: 42.r,
+              child: Icon(
+                icon,
+                size: 20.sp,
+                color: onTap == null ? skin.inkFaint : skin.accent,
+              ),
+            ),
+          ),
+        );
+
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.fromLTRB(12.w, 12.h, 12.w, 12.h),
+      decoration: BoxDecoration(
+        color: skin.paper,
+        borderRadius: BorderRadius.circular(18.r),
+        border: Border.all(color: skin.line),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: skin.isDark ? 0.25 : 0.04),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // ---- Header -------------------------------------------------
+          Row(
+            children: [
+              Container(
+                padding: EdgeInsets.all(7.r),
+                decoration: BoxDecoration(
+                  color: skin.accent.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(10.r),
+                ),
+                child: Icon(Icons.event_repeat_rounded, size: 17.sp, color: skin.accent),
+              ),
+              SizedBox(width: 10.w),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Pay several days at once'.tr,
+                      style: TextStyle(
+                        fontSize: 13.5.sp,
+                        fontWeight: FontWeight.w800,
+                        color: skin.ink,
+                      ),
+                    ),
+                    SizedBox(height: 2.h),
+                    Text(
+                      '${'One payment covers every day you choose'.tr} · $_max ${'open'.tr}',
+                      style: TextStyle(fontSize: 10.5.sp, color: skin.inkSoft),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          SizedBox(height: 14.h),
+
+          // ---- How many days ------------------------------------------
+          Text(
+            'How many days?'.tr,
+            style: TextStyle(fontSize: 11.sp, fontWeight: FontWeight.w700, color: skin.inkSoft),
+          ),
+          SizedBox(height: 6.h),
+          Row(
+            children: [
+              stepButton(Icons.remove_rounded, count > 1 ? () => _takeFirst(count - 1) : null),
+              SizedBox(width: 8.w),
+              Expanded(
+                child: SizedBox(
+                  height: 42.r,
+                  child: TextField(
+                    controller: roundsController,
+                    keyboardType: TextInputType.number,
+                    textAlign: TextAlign.center,
+                    inputFormatters: [
+                      FilteringTextInputFormatter.digitsOnly,
+                      LengthLimitingTextInputFormatter(3),
+                    ],
+                    style: TextStyle(
+                      fontSize: 17.sp,
+                      fontWeight: FontWeight.w900,
+                      color: skin.ink,
+                    ),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      contentPadding: EdgeInsets.symmetric(vertical: 10.h),
+                      suffixText: count == 1 ? 'day'.tr : 'days'.tr,
+                      suffixStyle: TextStyle(fontSize: 11.sp, color: skin.inkSoft),
+                      filled: true,
+                      fillColor: skin.accent.withValues(alpha: 0.05),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12.r),
+                        borderSide: BorderSide(color: skin.line),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12.r),
+                        borderSide: BorderSide(color: skin.accent, width: 1.4),
+                      ),
+                    ),
+                    onChanged: (v) {
+                      final n = int.tryParse(v);
+                      if (n == null || n < 1) return;
+                      if (n > _max) {
+                        _takeFirst(_max);
+                        return;
+                      }
+                      _takeFirst(n, syncField: false);
+                    },
+                    onSubmitted: (_) => _syncField(),
+                  ),
+                ),
+              ),
+              SizedBox(width: 8.w),
+              stepButton(Icons.add_rounded, count < _max ? () => _takeFirst(count + 1) : null),
+            ],
+          ),
+          SizedBox(height: 10.h),
+
+          // ---- Presets ------------------------------------------------
+          Wrap(
+            spacing: 6.w,
+            runSpacing: 6.h,
+            children: [
+              if (overdueOpen > 1)
+                preset('${'Overdue'.tr} ($overdueOpen)', overdueOpen,
+                    icon: Icons.warning_amber_rounded, tint: skin.danger),
+              if (_max >= 7) preset('1 ${'week'.tr}', 7),
+              if (_max >= 14) preset('2 ${'weeks'.tr}', 14),
+              if (_max >= 30) preset('30 ${'days'.tr}', 30),
+              preset('${'All'.tr} ($_max)', _max, icon: Icons.done_all_rounded),
+            ],
+          ),
+          SizedBox(height: 12.h),
+
+          // ---- Day strip ----------------------------------------------
+          SizedBox(
+            height: 66.h,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: _allDays.length,
+              separatorBuilder: (_, _) => SizedBox(width: 6.w),
+              itemBuilder: (context, i) {
+                final d = _allDays[i];
+                final key = _scheduleDayKey(d);
+                final on = selected.contains(key);
+                final locked = key == mainKey;
+                final overdue = overdueKeys.contains(key);
+                final base = overdue ? skin.danger : skin.accent;
+                // Selected: red for an overdue day, green for any other.
+                final fill = overdue ? skin.danger : skin.success;
+                return GestureDetector(
+                  onTap: () => _toggle(key, locked),
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 160),
+                    width: 50.w,
+                    decoration: BoxDecoration(
+                      color: on ? fill : skin.paper,
+                      borderRadius: BorderRadius.circular(12.r),
+                      border: Border.all(
+                        color: on ? fill : base.withValues(alpha: overdue ? 0.5 : 0.25),
+                        width: on ? 1.4 : 1,
+                      ),
+                    ),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(
+                          DateFormat('EEE').format(d).toUpperCase(),
+                          style: TextStyle(
+                            fontSize: 9.sp,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.5,
+                            color: on ? Colors.white70 : skin.inkSoft,
+                          ),
+                        ),
+                        Text(
+                          '${d.day}',
+                          style: TextStyle(
+                            fontSize: 17.sp,
+                            fontWeight: FontWeight.w900,
+                            color: on ? Colors.white : (overdue ? skin.danger : skin.ink),
+                          ),
+                        ),
+                        Text(
+                          locked ? 'FIRST'.tr : DateFormat('MMM').format(d),
+                          style: TextStyle(
+                            fontSize: 8.5.sp,
+                            fontWeight: FontWeight.w700,
+                            color: on ? Colors.white70 : skin.inkFaint,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          SizedBox(height: 8.h),
+          Row(
+            children: [
+              _LegendDot(color: skin.danger, label: 'Overdue'.tr),
+              SizedBox(width: 12.w),
+              _LegendDot(color: skin.success, label: 'Selected'.tr),
+            ],
+          ),
+
+          // ---- Total --------------------------------------------------
+          Container(
+            margin: EdgeInsets.only(top: 12.h),
+            padding: EdgeInsets.symmetric(horizontal: 12.w, vertical: 10.h),
+            decoration: BoxDecoration(
+              color: skin.accent.withValues(alpha: 0.07),
+              borderRadius: BorderRadius.circular(12.r),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '$count ${count == 1 ? 'day'.tr : 'days'.tr} × ${money.format(perDay)} ETB',
+                    style: TextStyle(fontSize: 12.sp, fontWeight: FontWeight.w600, color: skin.inkSoft),
+                  ),
+                ),
+                Text(
+                  '${money.format(perDay * count)} ETB',
+                  style: TextStyle(fontSize: 16.sp, fontWeight: FontWeight.w900, color: skin.accent),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _LegendDot extends StatelessWidget {
+  final Color color;
+  final String label;
+
+  const _LegendDot({required this.color, required this.label});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 8.r,
+          height: 8.r,
+          decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(3.r)),
+        ),
+        SizedBox(width: 4.w),
+        Text(label, style: TextStyle(fontSize: 10.sp, color: niya(context).inkSoft)),
+      ],
+    );
+  }
 }
 
 /// The Equb's terms, one tab away for as long as the member is in it.
@@ -2584,6 +3785,15 @@ class _HistoryTab extends StatelessWidget {
         final Color tone = isPaid
             ? skin.success
             : (p.isFailed ? skin.danger : skin.warning);
+        // When the member tried to pay, on the phone's own clock and time
+        // zone: "Dec 18, 11:18 AM".
+        final attempted = p.attemptedAt;
+        final triedAt = attempted == null
+            ? null
+            : 'history_tried_at'.trParams({
+                'time': DateFormat('MMM d, h:mm a').format(attempted),
+              });
+
         return Container(
           padding: EdgeInsets.all(16.r),
           decoration: BoxDecoration(
@@ -2600,7 +3810,10 @@ class _HistoryTab extends StatelessWidget {
               ),
             ],
           ),
-          child: Row(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+          Row(
             children: [
               Container(
                 height: 52.r,
@@ -2641,6 +3854,27 @@ class _HistoryTab extends StatelessWidget {
                       textColor: appColors.bodyTextSmallColor,
                       fontWeight: FontWeight.w500,
                     ),
+                    if (triedAt != null) ...[
+                      SizedBox(height: 4.h),
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.schedule_rounded,
+                            size: 12.sp,
+                            color: appColors.bodyTextSmallColor,
+                          ),
+                          SizedBox(width: 4.w),
+                          Flexible(
+                            child: CustomText(
+                              title: triedAt,
+                              fontSize: 11.5.sp,
+                              textColor: appColors.bodyTextSmallColor,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -2659,20 +3893,477 @@ class _HistoryTab extends StatelessWidget {
               ),
             ],
           ),
+          if (p.isPending && p.retryAt != null)
+            _RetryCountdown(retryAt: p.retryAt!, startedAt: attempted),
+            ],
+          ),
         );
       },
     );
   }
 }
 
-class _DrawTab extends StatelessWidget {
+/// Under a pending payment in History: how long until the member may try
+/// again, counting down on the phone, then "You can try again now".
+///
+/// The time is the server's (retry_in_seconds, see EqubPaymentResource),
+/// counted from when it arrived, so it is right whatever the phone's clock
+/// says. Pay can still refuse for longer if the bank cannot be reached; it
+/// then says how long itself.
+class _RetryCountdown extends StatefulWidget {
+  final DateTime retryAt;
+  final DateTime? startedAt;
+
+  const _RetryCountdown({required this.retryAt, this.startedAt});
+
+  @override
+  State<_RetryCountdown> createState() => _RetryCountdownState();
+}
+
+class _RetryCountdownState extends State<_RetryCountdown> {
+  Timer? _tick;
+
+  @override
+  void initState() {
+    super.initState();
+    _startIfNeeded();
+  }
+
+  @override
+  void didUpdateWidget(covariant _RetryCountdown old) {
+    super.didUpdateWidget(old);
+    if (old.retryAt != widget.retryAt) _startIfNeeded();
+  }
+
+  void _startIfNeeded() {
+    _tick?.cancel();
+    _tick = null;
+    if (_remaining() > Duration.zero) {
+      _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
+        if (_remaining() <= Duration.zero) {
+          _tick?.cancel();
+          _tick = null;
+        }
+        setState(() {});
+      });
+    }
+  }
+
+  Duration _remaining() {
+    final left = widget.retryAt.difference(DateTime.now());
+    return left.isNegative ? Duration.zero : left;
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    _tick = null;
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final appColors = colors(context);
+    final skin = niya(context);
+    final left = _remaining();
+    final waiting = left > Duration.zero;
+    final tone = waiting ? skin.warning : skin.success;
+
+    // How much of the wait has passed, for the bar. From the attempt when it
+    // is known, otherwise from a two-minute window.
+    final start = widget.startedAt;
+    final total = start != null && widget.retryAt.isAfter(start)
+        ? widget.retryAt.difference(start)
+        : const Duration(minutes: 2);
+    final progress = total.inMilliseconds <= 0
+        ? 1.0
+        : (1 - left.inMilliseconds / total.inMilliseconds).clamp(0.0, 1.0);
+
+    final mm = left.inMinutes.toString().padLeft(2, '0');
+    final ss = (left.inSeconds % 60).toString().padLeft(2, '0');
+
+    return Container(
+      margin: EdgeInsets.only(top: 14.h),
+      padding: EdgeInsets.all(12.r),
+      decoration: BoxDecoration(
+        color: tone.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(16.r),
+        border: Border.all(color: tone.withValues(alpha: 0.25)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                waiting ? Icons.timer_outlined : Icons.refresh_rounded,
+                size: 18.sp,
+                color: tone,
+              ),
+              SizedBox(width: 8.w),
+              Expanded(
+                child: CustomText(
+                  title: waiting
+                      ? 'history_retry_in'.tr
+                      : 'history_retry_now'.tr,
+                  fontSize: 13.sp,
+                  fontWeight: FontWeight.w700,
+                  textColor: appColors.titleTextColor,
+                ),
+              ),
+              if (waiting)
+                Container(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: 10.w,
+                    vertical: 4.h,
+                  ),
+                  decoration: BoxDecoration(
+                    color: tone.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(10.r),
+                  ),
+                  child: Text(
+                    '$mm:$ss',
+                    style: TextStyle(
+                      color: tone,
+                      fontSize: 16.sp,
+                      fontWeight: FontWeight.w900,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          if (waiting) ...[
+            SizedBox(height: 10.h),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(99),
+              child: LinearProgressIndicator(
+                value: progress,
+                minHeight: 6.h,
+                color: tone,
+                backgroundColor: tone.withValues(alpha: 0.15),
+              ),
+            ),
+          ],
+          SizedBox(height: 8.h),
+          CustomText(
+            title: waiting
+                ? 'history_retry_wait_hint'.tr
+                : 'history_retry_now_hint'.tr,
+            fontSize: 11.5.sp,
+            maxLines: 3,
+            fontWeight: FontWeight.w500,
+            textColor: appColors.bodyTextSmallColor,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The Draw tab: two views, switched at the bottom — the group's members
+/// (without names) and the draws.
+class _DrawTab extends StatefulWidget {
+  final List<EqubDraw> draws;
+  final List<EqubMembership> places;
+
+  const _DrawTab({required this.draws, this.places = const []});
+
+  @override
+  State<_DrawTab> createState() => _DrawTabState();
+}
+
+class _DrawTabState extends State<_DrawTab> {
+  /// 0 = members, 1 = draws.
+  int _view = 1;
+
+  @override
+  Widget build(BuildContext context) {
+    final ownPlace = widget.places.where((p) => p.id != null).toList();
+
+    return Column(
+      children: [
+        Expanded(
+          child: _view == 0
+              ? _MembersView(
+                  membershipId: ownPlace.isEmpty ? null : ownPlace.first.id,
+                )
+              : _DrawsView(draws: widget.draws, places: widget.places),
+        ),
+        _DrawViewSwitch(
+          selected: _view,
+          onChanged: (v) => setState(() => _view = v),
+        ),
+      ],
+    );
+  }
+}
+
+/// "Members | Draws" at the bottom of the Draw tab.
+class _DrawViewSwitch extends StatelessWidget {
+  final int selected;
+  final ValueChanged<int> onChanged;
+
+  const _DrawViewSwitch({required this.selected, required this.onChanged});
+
+  @override
+  Widget build(BuildContext context) {
+    final appColors = colors(context);
+    final skin = niya(context);
+
+    Widget option(int value, IconData icon, String label) {
+      final on = value == selected;
+      return Expanded(
+        child: GestureDetector(
+          onTap: () => onChanged(value),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            padding: EdgeInsets.symmetric(vertical: 11.h),
+            decoration: BoxDecoration(
+              color: on ? AppStaticColor.primary : Colors.transparent,
+              borderRadius: BorderRadius.circular(12.r),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(icon, size: 18.sp, color: on ? Colors.white : skin.inkSoft),
+                SizedBox(width: 6.w),
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 14.sp,
+                    fontWeight: FontWeight.w800,
+                    color: on ? Colors.white : skin.inkSoft,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return SafeArea(
+      top: false,
+      child: Container(
+        margin: EdgeInsets.fromLTRB(16.w, 6.h, 16.w, 10.h),
+        padding: EdgeInsets.all(4.r),
+        decoration: BoxDecoration(
+          color: appColors.accentColor,
+          borderRadius: BorderRadius.circular(16.r),
+          border: Border.all(color: skin.line),
+        ),
+        child: Row(
+          children: [
+            option(0, Icons.groups_rounded, _trOr('draw_view_members', 'Members')),
+            SizedBox(width: 4.w),
+            option(1, Icons.emoji_events_rounded, _trOr('draw_view_draws', 'Draws')),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The group's members as "Member 1", "Member 2 (You)"… — never names.
+///
+/// The server lists every seat the group was set up for, joined or not, so
+/// nobody can tell from here how many people have actually joined.
+class _MembersView extends StatefulWidget {
+  final int? membershipId;
+
+  const _MembersView({required this.membershipId});
+
+  @override
+  State<_MembersView> createState() => _MembersViewState();
+}
+
+class _MembersViewState extends State<_MembersView> {
+  Future<dynamic>? _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  void _load() {
+    final id = widget.membershipId;
+    if (id == null) return;
+    _future = context.read<EqubDetailBloc>().repository.fetchRoster(id);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final appColors = colors(context);
+    final skin = niya(context);
+
+    if (widget.membershipId == null) {
+      return Center(
+        child: Padding(
+          padding: EdgeInsets.all(24.r),
+          child: CustomText(
+            title: _trOr('members_not_joined', 'Join this Equb to see its members.'),
+            fontSize: 13.sp,
+            fontWeight: FontWeight.w500,
+            textAlign: TextAlign.center,
+            textColor: appColors.bodyTextSmallColor,
+          ),
+        ),
+      );
+    }
+
+    return FutureBuilder<dynamic>(
+      future: _future,
+      builder: (context, snap) {
+        if (snap.connectionState != ConnectionState.done) {
+          return const Center(child: CircularProgressIndicator());
+        }
+
+        final result = snap.data;
+        EqubRoster? roster;
+        String? error;
+        result?.fold((f) => error = f.errorMessage, (r) => roster = r);
+
+        if (roster == null) {
+          return Center(
+            child: Padding(
+              padding: EdgeInsets.all(24.r),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CustomText(
+                    title: error ?? _trOr('members_load_failed', 'Could not load the members.'),
+                    fontSize: 13.sp,
+                    fontWeight: FontWeight.w500,
+                    textAlign: TextAlign.center,
+                    textColor: appColors.bodyTextSmallColor,
+                  ),
+                  SizedBox(height: 10.h),
+                  TextButton(
+                    onPressed: () => setState(_load),
+                    child: Text('retry'.tr),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        final seats = roster!.members;
+
+        return RefreshIndicator(
+          onRefresh: () async {
+            setState(_load);
+            await _future;
+          },
+          child: ListView.separated(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: EdgeInsets.fromLTRB(20.w, 16.h, 20.w, 16.h),
+            itemCount: seats.length + 1,
+            separatorBuilder: (_, _) => SizedBox(height: 10.h),
+            itemBuilder: (context, index) {
+              if (index == 0) {
+                return Padding(
+                  padding: EdgeInsets.only(bottom: 4.h),
+                  child: Row(
+                    children: [
+                      Icon(Icons.lock_outline_rounded, size: 14.sp, color: skin.inkSoft),
+                      SizedBox(width: 6.w),
+                      Expanded(
+                        child: CustomText(
+                          title: _trOr(
+                            'members_privacy_note',
+                            'Members are numbered to protect everyone\'s privacy.',
+                          ),
+                          fontSize: 12.sp,
+                          fontWeight: FontWeight.w500,
+                          textColor: appColors.bodyTextSmallColor,
+                        ),
+                      ),
+                      CustomText(
+                        title: '${roster!.total} ${_trOr('members_count_suffix', 'members')}',
+                        fontSize: 12.sp,
+                        fontWeight: FontWeight.w800,
+                        textColor: appColors.titleTextColor,
+                      ),
+                    ],
+                  ),
+                );
+              }
+
+              final seat = seats[index - 1];
+              final highlight = seat.isYou || seat.isYours;
+              final label = '${_trOr('member_label', 'Member')} ${seat.position}';
+              final suffix = seat.isYou
+                  ? ' (${_trOr('you_label', 'You')})'
+                  : seat.isYours
+                      ? ' (${_trOr('yours_label', 'Yours')})'
+                      : '';
+
+              return Container(
+                padding: EdgeInsets.symmetric(horizontal: 14.w, vertical: 12.h),
+                decoration: BoxDecoration(
+                  color: highlight
+                      ? AppStaticColor.primary.withValues(alpha: 0.08)
+                      : appColors.accentColor,
+                  borderRadius: BorderRadius.circular(14.r),
+                  border: Border.all(
+                    color: highlight
+                        ? AppStaticColor.primary.withValues(alpha: 0.45)
+                        : skin.line,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 18.r,
+                      backgroundColor: highlight
+                          ? AppStaticColor.primary
+                          : AppStaticColor.primary.withValues(alpha: 0.10),
+                      child: Text(
+                        '${seat.position}',
+                        style: TextStyle(
+                          fontSize: 14.sp,
+                          fontWeight: FontWeight.w900,
+                          color: highlight ? Colors.white : AppStaticColor.primary,
+                        ),
+                      ),
+                    ),
+                    SizedBox(width: 12.w),
+                    Expanded(
+                      child: CustomText(
+                        title: '$label$suffix',
+                        fontSize: 14.sp,
+                        fontWeight: highlight ? FontWeight.w800 : FontWeight.w600,
+                        textColor: appColors.titleTextColor,
+                      ),
+                    ),
+                    Icon(
+                      highlight ? Icons.person_rounded : Icons.person_outline_rounded,
+                      size: 20.sp,
+                      color: highlight ? AppStaticColor.primary : skin.inkSoft,
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _DrawsView extends StatelessWidget {
   final List<EqubDraw> draws;
 
   /// Every place the member holds in this Equb: their own, and any they pay
   /// for under "My Responsibility People". Each has its own draw status.
   final List<EqubMembership> places;
 
-  const _DrawTab({required this.draws, this.places = const []});
+  const _DrawsView({required this.draws, this.places = const []});
 
   @override
   Widget build(BuildContext context) {
@@ -3251,6 +4942,270 @@ class _DrawStatusCard extends StatelessWidget {
                   ),
                 ],
               ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Leaving an Equb that has been paid into
+//
+// A member who has paid but not won may leave, by request. The request waits
+// for an admin; until then the Equb shows "pending" in place of Pay and the
+// payment calendar. On approval they get back what they paid, less the
+// company fee (5% by default) — the server works the figures out and sends
+// them as `leave_preview` / `leave_request`.
+// ---------------------------------------------------------------------------
+
+/// [key] translated, or [english] while a language file does not have it.
+String _trOr(String key, String english) {
+  final value = key.tr;
+  return value == key ? english : value;
+}
+
+String _feeLabel(double percent) {
+  final text = percent == percent.roundToDouble()
+      ? percent.toStringAsFixed(0)
+      : percent.toStringAsFixed(1);
+  return '$text%';
+}
+
+/// Paid, minus the company fee, equals the refund — with the warning.
+class _RefundBreakdown extends StatelessWidget {
+  final LeavePreview preview;
+
+  const _RefundBreakdown({required this.preview});
+
+  @override
+  Widget build(BuildContext context) {
+    final appColors = colors(context);
+    final warning = niya(context).warning;
+    final money = NumberFormat('#,##0.##');
+
+    Widget line(String label, String value, {Color? color, bool bold = false}) {
+      return Padding(
+        padding: EdgeInsets.symmetric(vertical: 4.h),
+        child: Row(
+          children: [
+            Expanded(
+              child: CustomText(
+                title: label,
+                fontSize: 13.sp,
+                fontWeight: bold ? FontWeight.w800 : FontWeight.w500,
+                textColor: appColors.bodyTextColor,
+              ),
+            ),
+            CustomText(
+              title: value,
+              fontSize: bold ? 16.sp : 13.sp,
+              fontWeight: bold ? FontWeight.w900 : FontWeight.w700,
+              textColor: color ?? appColors.titleTextColor,
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.all(14.r),
+      decoration: BoxDecoration(
+        color: warning.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(14.r),
+        border: Border.all(color: warning.withValues(alpha: 0.45)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.info_rounded, color: warning, size: 18.sp),
+              SizedBox(width: 8.w),
+              Expanded(
+                child: CustomText(
+                  title: _trOr(
+                    'leave_fee_warning',
+                    'You will get your money back, but a :percent company fee will be taken.',
+                  ).replaceAll(':percent', _feeLabel(preview.feePercent)),
+                  fontSize: 12.5.sp,
+                  fontWeight: FontWeight.w700,
+                  textColor: warning,
+                ),
+              ),
+            ],
+          ),
+          SizedBox(height: 10.h),
+          line(_trOr('leave_paid_so_far', 'Paid so far'), '${money.format(preview.paidAmount)} ETB'),
+          line(
+            '${_trOr('leave_company_fee', 'Company fee')} (${_feeLabel(preview.feePercent)})',
+            '− ${money.format(preview.feeAmount)} ETB',
+            color: niya(context).danger,
+          ),
+          Divider(height: 14.h, color: warning.withValues(alpha: 0.35)),
+          line(
+            _trOr('leave_you_get', 'You will get back'),
+            '${money.format(preview.refundAmount)} ETB',
+            color: niya(context).success,
+            bold: true,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Shown in place of the payment calendar while the request waits.
+class _LeavePendingPanel extends StatelessWidget {
+  final LeaveRequestInfo request;
+
+  const _LeavePendingPanel({required this.request});
+
+  @override
+  Widget build(BuildContext context) {
+    final appColors = colors(context);
+    final warning = niya(context).warning;
+    final requested = DateTime.tryParse(request.requestedAt ?? '')?.toLocal();
+
+    return ListView(
+      padding: EdgeInsets.fromLTRB(16.w, 16.h, 16.w, 24.h),
+      children: [
+        Container(
+          padding: EdgeInsets.all(20.r),
+          decoration: BoxDecoration(
+            color: appColors.accentColor,
+            borderRadius: BorderRadius.circular(20.r),
+            border: Border.all(color: warning.withValues(alpha: 0.45)),
+          ),
+          child: Column(
+            children: [
+              Container(
+                padding: EdgeInsets.all(16.r),
+                decoration: BoxDecoration(
+                  color: warning.withValues(alpha: 0.12),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(Icons.hourglass_top_rounded, color: warning, size: 34.sp),
+              ),
+              SizedBox(height: 14.h),
+              CustomText(
+                title: _trOr('leave_pending_title', 'Leave request pending'),
+                fontSize: 18.sp,
+                fontWeight: FontWeight.w800,
+                textAlign: TextAlign.center,
+                textColor: appColors.titleTextColor,
+              ),
+              SizedBox(height: 8.h),
+              CustomText(
+                title: _trOr(
+                  'leave_pending_body',
+                  'Niya is reviewing your request to leave this Equb. You do not need to pay while you wait. We will notify you when it is approved.',
+                ),
+                fontSize: 13.sp,
+                fontWeight: FontWeight.w500,
+                textAlign: TextAlign.center,
+                textColor: appColors.bodyTextSmallColor,
+              ),
+              if (requested != null) ...[
+                SizedBox(height: 8.h),
+                CustomText(
+                  title: '${_trOr('leave_requested_on', 'Requested on')} '
+                      '${DateFormat('d MMM yyyy, HH:mm').format(requested)}',
+                  fontSize: 12.sp,
+                  fontWeight: FontWeight.w600,
+                  textAlign: TextAlign.center,
+                  textColor: appColors.bodyTextSmallColor,
+                ),
+              ],
+              SizedBox(height: 16.h),
+              _RefundBreakdown(preview: request.amounts),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// The bottom bar while the request waits: no Pay, no Leave.
+class _LeavePendingBar extends StatelessWidget {
+  final LeaveRequestInfo request;
+
+  const _LeavePendingBar({required this.request});
+
+  @override
+  Widget build(BuildContext context) {
+    final warning = niya(context).warning;
+    final money = NumberFormat('#,##0.##');
+
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.symmetric(horizontal: 16.w, vertical: 14.h),
+      decoration: BoxDecoration(
+        color: warning.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(14.r),
+        border: Border.all(color: warning.withValues(alpha: 0.45)),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.hourglass_top_rounded, color: warning, size: 20.sp),
+          SizedBox(width: 10.w),
+          Expanded(
+            child: CustomText(
+              title: _trOr('leave_pending_title', 'Leave request pending'),
+              fontSize: 14.sp,
+              fontWeight: FontWeight.w800,
+              textColor: warning,
+            ),
+          ),
+          CustomText(
+            title: '${money.format(request.amounts.refundAmount)} ETB',
+            fontSize: 14.sp,
+            fontWeight: FontWeight.w900,
+            textColor: niya(context).success,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// A leave request an admin turned down, with their reason.
+class _LeaveRejectedNote extends StatelessWidget {
+  final String? note;
+
+  const _LeaveRejectedNote({this.note});
+
+  @override
+  Widget build(BuildContext context) {
+    final appColors = colors(context);
+    final danger = niya(context).danger;
+
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.all(12.r),
+      decoration: BoxDecoration(
+        color: danger.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(14.r),
+        border: Border.all(color: danger.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.block_rounded, color: danger, size: 18.sp),
+          SizedBox(width: 10.w),
+          Expanded(
+            child: CustomText(
+              title: [
+                _trOr('leave_rejected', 'Your leave request was not approved.'),
+                if (note != null && note!.trim().isNotEmpty) note!.trim(),
+              ].join(' '),
+              fontSize: 12.sp,
+              fontWeight: FontWeight.w600,
+              textColor: appColors.bodyTextColor,
             ),
           ),
         ],

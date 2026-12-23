@@ -12,9 +12,11 @@ import 'package:niya_equb/features/member/home/state/ekub_home_event.dart';
 import 'package:niya_equb/features/member/home/state/ekub_home_state.dart';
 import 'package:niya_equb/features/member/home/models/home_promotions.dart';
 import 'package:niya_equb/features/member/home/presentation/widgets/banner_image.dart';
+import 'package:niya_equb/features/member/live_draw/live_draw_banner.dart';
 
 import 'package:niya_equb/features/member/packages/data/repository/ekub_packages_repository.dart';
 import 'package:niya_equb/features/member/packages/presentation/screens/equb_detail_screen.dart';
+import 'package:niya_equb/features/member/payments/presentation/widgets/payment_progress_bar.dart';
 import 'package:niya_equb/shared/presentation/widgets/niya_style.dart';
 import 'package:niya_equb/shared/widgets/custom_text.dart';
 import 'package:niya_equb/shared/widgets/skeleton.dart';
@@ -64,11 +66,6 @@ class EkubHomeScreen extends StatelessWidget {
           EkubHomeSuccess s =>
             s.promotions?.slideSeconds ?? HomePromotions.defaultSlideSeconds,
           _ => HomePromotions.defaultSlideSeconds,
-        };
-
-        final companyFacts = switch (state) {
-          EkubHomeSuccess s => s.promotions?.companyFacts ?? const [],
-          _ => const <CompanyFact>[],
         };
 
         final appColors = colors(context);
@@ -127,6 +124,9 @@ class EkubHomeScreen extends StatelessWidget {
                   actions: [SizedBox(width: 6.w)],
                 ),
 
+                // A live draw the member can watch right now (empty otherwise).
+                const SliverToBoxAdapter(child: LiveDrawBanner()),
+
                 if (banners.isNotEmpty)
                   SliverToBoxAdapter(
                     child: Padding(
@@ -135,14 +135,6 @@ class EkubHomeScreen extends StatelessWidget {
                         banners: banners,
                         slideDuration: Duration(seconds: slideSeconds),
                       ),
-                    ),
-                  ),
-
-                if (companyFacts.isNotEmpty)
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: EdgeInsets.only(top: 16.h),
-                      child: _CompanyFactsSection(facts: companyFacts),
                     ),
                   ),
 
@@ -267,84 +259,6 @@ class EkubHomeScreen extends StatelessWidget {
   }
 }
 
-class _CompanyFactsSection extends StatelessWidget {
-  final List<CompanyFact> facts;
-  const _CompanyFactsSection({required this.facts});
-
-  @override
-  Widget build(BuildContext context) {
-    final appColors = colors(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: EdgeInsets.symmetric(horizontal: 16.w),
-          child: CustomText(
-            title: 'Niya Facts'.tr,
-            fontSize: 14.sp,
-            textColor: appColors.titleTextColor,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        SizedBox(height: 12.h),
-        SizedBox(
-          height: 68.h,
-          child: ListView.separated(
-            padding: EdgeInsets.symmetric(horizontal: 16.w),
-            scrollDirection: Axis.horizontal,
-            itemCount: facts.length,
-            separatorBuilder: (_, _) => SizedBox(width: 8.w),
-            itemBuilder: (context, index) {
-              final fact = facts[index];
-              return Container(
-                padding: EdgeInsets.symmetric(horizontal: 16.w, vertical: 8.h),
-                decoration: BoxDecoration(
-                  color: appColors.accentColor,
-                  borderRadius: BorderRadius.circular(16.r),
-                  border: Border.all(
-                    color: appColors.borderColor!.withValues(alpha: 0.5),
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(
-                        alpha: isDark ? 0.2 : 0.04,
-                      ),
-                      blurRadius: 8,
-                      offset: const Offset(0, 2),
-                    ),
-                  ],
-                ),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    CustomText(
-                      title: fact.value ?? '',
-                      fontSize: 15.sp,
-                      fontWeight: FontWeight.w800,
-                      textColor: appColors.primaryColor,
-                    ),
-                    SizedBox(height: 2.h),
-                    CustomText(
-                      title: fact.label ?? '',
-                      fontSize: 10.sp,
-                      fontWeight: FontWeight.w500,
-                      textColor: appColors.bodyTextSmallColor,
-                      maxLines: 1,
-                    ),
-                  ],
-                ),
-              );
-            },
-          ),
-        ),
-      ],
-    );
-  }
-}
-
 class _BannerCarousel extends StatefulWidget {
   final List<EqubBanner> banners;
 
@@ -403,15 +317,31 @@ class _BannerCarouselState extends State<_BannerCarousel> {
     }
 
     final next = _currentPage < widget.banners.length - 1 ? _currentPage + 1 : 0;
-    _pageController
-        .animateToPage(
-          next,
-          duration: const Duration(milliseconds: 600),
-          curve: Curves.easeInOutCubic,
-        )
-        // The scroll listener restarts the count when the page lands; this
-        // covers the cases where no scroll happens (target already shown).
-        .whenComplete(_startTimer);
+
+    // The home screen stays mounted underneath other screens (an Equb, the
+    // payment sheet). Its element can then be inactive, and sliding there
+    // throws "Cannot get renderObject of inactive element", which crashed the
+    // app while a member was paying. So: slide only while this screen is the
+    // one on top, and never let a banner that failed to move reach the crash
+    // screen; just count another full duration.
+    try {
+      if (ModalRoute.of(context)?.isCurrent == false) {
+        _startTimer();
+        return;
+      }
+
+      _pageController
+          .animateToPage(
+            next,
+            duration: const Duration(milliseconds: 600),
+            curve: Curves.easeInOutCubic,
+          )
+          // The scroll listener restarts the count when the page lands; this
+          // covers the cases where no scroll happens (target already shown).
+          .whenComplete(_startTimer);
+    } catch (e) {
+      _startTimer();
+    }
   }
 
   /// Holds the countdown while a finger is on the carousel and restarts it,
@@ -658,7 +588,10 @@ class _JoinedGroupCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(16.r),
         border: Border.all(color: appColors.borderColor!),
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
         children: [
           // The Niya mark on a tile of its own: white with the black shield
           // by day, and at night a dark tile with the white-shield logo, so
@@ -732,13 +665,19 @@ class _JoinedGroupCard extends StatelessWidget {
             size: 22.sp,
           ),
         ],
+          ),
+          // Where this place stands on payments, without opening it:
+          // rounds paid, anything overdue, and what is due next.
+          SizedBox(height: 12.h),
+          PaymentProgressBar(membership: membership, compact: false),
+        ],
       ),
     );
   }
 }
 
 /// The home screen's shape while its first load is in flight — greeting,
-/// banner, the facts row and two Equb cards — as soft pulsing blocks.
+/// banner and two Equb cards — as soft pulsing blocks.
 class _HomeSkeleton extends StatelessWidget {
   const _HomeSkeleton();
 
@@ -767,15 +706,6 @@ class _HomeSkeleton extends StatelessWidget {
           padding: EdgeInsets.fromLTRB(16.w, 16.h, 16.w, 16.h),
           children: [
             Skeleton(height: 160.h, radius: 20.r),
-            SizedBox(height: 16.h),
-            Row(
-              children: [
-                for (var i = 0; i < 3; i++) ...[
-                  if (i > 0) SizedBox(width: 10.w),
-                  Expanded(child: Skeleton(height: 68.h, radius: 14.r)),
-                ],
-              ],
-            ),
             SizedBox(height: 22.h),
             Skeleton(width: 140.w, height: 16.h),
             SizedBox(height: 12.h),

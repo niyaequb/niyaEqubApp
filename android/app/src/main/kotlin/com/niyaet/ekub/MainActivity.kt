@@ -202,6 +202,10 @@ class MainActivity : AudioServiceActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        // Card payments: EthSwitch's checkout in the app's own payment screen.
+        // See NiyaCheckout.kt and lib/core/service/payments/web_checkout_bridge.dart.
+        NiyaCheckout.register(flutterEngine.dartExecutor.binaryMessenger, this)
     }
 
     /** [pkg]'s launcher intent, or null when it is not installed. */

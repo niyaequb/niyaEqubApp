@@ -63,16 +63,16 @@ class SocialSettings {
   final String? tiktok;
   final String? instagram;
   final String? youtube;
-  final String? twitter;
-  final String? linkedin;
+  final String? whatsapp;
+  final String? facebook;
 
   const SocialSettings({
     this.telegram,
     this.tiktok,
     this.instagram,
     this.youtube,
-    this.twitter,
-    this.linkedin,
+    this.whatsapp,
+    this.facebook,
   });
 
   factory SocialSettings.fromJson(Map<String, dynamic> json) {
@@ -81,20 +81,24 @@ class SocialSettings {
       tiktok: json['tiktok'] as String?,
       instagram: json['instagram'] as String?,
       youtube: json['youtube'] as String?,
-      twitter: json['twitter'] as String?,
-      linkedin: json['linkedin'] as String?,
+      // Twitter/LinkedIn were replaced by WhatsApp/Facebook. Older servers
+      // still send the old keys, so fall back to them.
+      whatsapp: (json['whatsapp'] ?? json['twitter']) as String?,
+      facebook: (json['facebook'] ?? json['linkedin']) as String?,
     );
   }
+
+  static bool _has(String? v) => v != null && v.trim().isNotEmpty;
 
   /// Returns a list of non-null platform entries as (name, url) pairs
   List<({String name, String url})> get entries {
     return [
-      if (telegram != null) (name: 'Telegram', url: telegram!),
-      if (tiktok != null) (name: 'TikTok', url: tiktok!),
-      if (instagram != null) (name: 'Instagram', url: instagram!),
-      if (youtube != null) (name: 'YouTube', url: youtube!),
-      if (twitter != null) (name: 'Twitter / X', url: twitter!),
-      if (linkedin != null) (name: 'LinkedIn', url: linkedin!),
+      if (_has(telegram)) (name: 'Telegram', url: telegram!),
+      if (_has(tiktok)) (name: 'TikTok', url: tiktok!),
+      if (_has(instagram)) (name: 'Instagram', url: instagram!),
+      if (_has(youtube)) (name: 'YouTube', url: youtube!),
+      if (_has(whatsapp)) (name: 'WhatsApp', url: whatsapp!),
+      if (_has(facebook)) (name: 'Facebook', url: facebook!),
     ];
   }
 }

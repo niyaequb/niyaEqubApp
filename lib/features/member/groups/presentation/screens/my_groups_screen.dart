@@ -17,6 +17,7 @@ import 'package:niya_equb/features/member/groups/state/group_list_bloc.dart';
 import 'package:niya_equb/features/member/groups/state/group_list_event.dart';
 import 'package:niya_equb/features/member/groups/state/group_list_state.dart';
 import 'package:niya_equb/features/member/packages/presentation/widgets/equb_visuals.dart';
+import 'package:niya_equb/features/member/payments/presentation/widgets/payment_progress_bar.dart';
 import 'package:niya_equb/shared/presentation/widgets/niya_night_theme.dart';
 import 'package:niya_equb/shared/presentation/widgets/niya_style.dart';
 
@@ -396,6 +397,14 @@ class _GroupCard extends StatelessWidget {
                   ),
                 ],
               ),
+              // The member's own payment standing in this group, on the
+              // card: rounds paid, overdue, next due. Nothing is shown until
+              // they hold a place here.
+              if (group.status == 'running' || group.status == 'completed')
+                Padding(
+                  padding: EdgeInsets.fromLTRB(4.w, 12.h, 8.w, 0),
+                  child: GroupPaymentBar(groupId: group.id),
+                ),
               if (group.isRejected && group.rejectionReason != null) ...[
                 SizedBox(height: 10.h),
                 Container(

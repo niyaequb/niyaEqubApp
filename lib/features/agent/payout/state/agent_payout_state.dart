@@ -19,18 +19,20 @@ class AgentPayoutSuccess extends AgentPayoutState {
   final AgentDashboardData? dashboard;
   final List<AgentPayment> payments;
   final bool hasBankInfo;
-  /// Current filter: 'all', 'pending', 'completed', 'failed'
+  final AgentBank? bank;
+  /// Current filter: 'all', 'pending', 'completed', 'failed', 'cancelled'
   final String statusFilter;
 
   AgentPayoutSuccess({
     this.dashboard,
     this.payments = const [],
     required this.hasBankInfo,
+    this.bank,
     this.statusFilter = 'all',
   });
 
   @override
-  List<Object?> get props => [dashboard, payments, hasBankInfo, statusFilter];
+  List<Object?> get props => [dashboard, payments, hasBankInfo, bank, statusFilter];
 }
 
 class AgentPayoutFailure extends AgentPayoutState {

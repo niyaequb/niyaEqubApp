@@ -66,8 +66,71 @@ class AgentDashboardRepository {
 /// Response: { "status": "success", "data": { "agent_id", "referral_code", "members_count",
 ///   "total_earned", "pending_amount", "balance", "approved_amount",
 ///   "payment_requests_pending_amount", "payment_requests_paid_amount" } }
+/// One commission line on the dashboard.
+class AgentRecentCommission {
+  final String? memberName;
+  final String? source;
+  final double amount;
+  final String? status;
+  final DateTime? createdAt;
+
+  const AgentRecentCommission({
+    this.memberName,
+    this.source,
+    this.amount = 0,
+    this.status,
+    this.createdAt,
+  });
+
+  factory AgentRecentCommission.fromJson(Map<String, dynamic> json) {
+    return AgentRecentCommission(
+      memberName: json['member_name']?.toString(),
+      source: json['source']?.toString(),
+      amount: double.tryParse(json['amount']?.toString() ?? '') ?? 0,
+      status: json['status']?.toString(),
+      createdAt: DateTime.tryParse(json['created_at']?.toString() ?? ''),
+    );
+  }
+}
+
+/// One recently registered member on the dashboard.
+class AgentRecentMember {
+  final String? fullName;
+  final String? phone;
+  final DateTime? registeredAt;
+
+  const AgentRecentMember({this.fullName, this.phone, this.registeredAt});
+
+  factory AgentRecentMember.fromJson(Map<String, dynamic> json) {
+    return AgentRecentMember(
+      fullName: json['full_name']?.toString(),
+      phone: json['phone']?.toString(),
+      registeredAt: DateTime.tryParse(json['registered_at']?.toString() ?? ''),
+    );
+  }
+}
+
+/// Money as "ETB 1,234.50": always two decimals, never rounded away.
+String formatEtb(double? value) {
+  final v = value ?? 0;
+  final negative = v < 0;
+  final parts = v.abs().toStringAsFixed(2).split('.');
+  final whole = parts[0].replaceAllMapped(
+    RegExp(r'\B(?=(\d{3})+(?!\d))'),
+    (_) => ',',
+  );
+  return 'ETB ${negative ? '-' : ''}$whole.${parts[1]}';
+}
+
 class AgentDashboardData {
   final int? agentId;
+  final String? name;
+  final bool isActive;
+  final int membersThisMonth;
+  final double earnedThisMonth;
+  final double paidAmount;
+  final List<AgentRecentCommission> recentCommissions;
+  final List<AgentRecentMember> recentMembers;
   final String? referralCode;
   final int? membersCount;
   final double? totalEarned;
@@ -79,6 +142,13 @@ class AgentDashboardData {
 
   const AgentDashboardData({
     this.agentId,
+    this.name,
+    this.isActive = true,
+    this.membersThisMonth = 0,
+    this.earnedThisMonth = 0,
+    this.paidAmount = 0,
+    this.recentCommissions = const [],
+    this.recentMembers = const [],
     this.referralCode,
     this.membersCount,
     this.totalEarned,
@@ -103,8 +173,28 @@ class AgentDashboardData {
       return int.tryParse(v.toString());
     }
 
+    List<Map<String, dynamic>> listOf(dynamic v) => v is List
+        ? v.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+        : const [];
+
     return AgentDashboardData(
       agentId: parseInt(json['agent_id'] ?? json['agentId']),
+      name: json['name']?.toString(),
+      isActive: json['is_active'] == null
+          ? true
+          : (json['is_active'] == true || json['is_active'] == 1),
+      membersThisMonth: parseInt(json['members_this_month']) ?? 0,
+      earnedThisMonth: parseDouble(json['earned_this_month']) ?? 0,
+      paidAmount: parseDouble(
+            json['paid_amount'] ?? json['payment_requests_paid_amount'],
+          ) ??
+          0,
+      recentCommissions: listOf(
+        json['recent_commissions'],
+      ).map(AgentRecentCommission.fromJson).toList(),
+      recentMembers: listOf(
+        json['recent_members'],
+      ).map(AgentRecentMember.fromJson).toList(),
       referralCode:
           json['referral_code']?.toString() ?? json['referralCode']?.toString(),
       membersCount: parseInt(json['members_count'] ?? json['membersCount']),
@@ -128,8 +218,7 @@ class AgentDashboardData {
   }
 
   String get totalCommissionFormatted {
-    if (totalEarned == null) return '0';
-    return 'ETB ${_formatNum(totalEarned!)}';
+    return formatEtb(totalEarned);
   }
 
   String get membersReferredFormatted {
@@ -138,36 +227,32 @@ class AgentDashboardData {
   }
 
   String get pendingCommissionFormatted {
-    if (pendingAmount == null) return '0';
-    return 'ETB ${_formatNum(pendingAmount!)}';
+    return formatEtb(pendingAmount);
   }
 
   String get approvedAmountFormatted {
-    if (approvedAmount == null) return '0';
-    return 'ETB ${_formatNum(approvedAmount!)}';
+    return formatEtb(approvedAmount);
   }
 
   String get balanceFormatted {
-    if (balance == null) return '0';
-    return 'ETB ${_formatNum(balance!)}';
+    return formatEtb(balance);
   }
 
   String get paymentRequestsPendingAmountFormatted {
-    if (paymentRequestsPendingAmount == null) return '0';
-    return 'ETB ${_formatNum(paymentRequestsPendingAmount!)}';
+    return formatEtb(paymentRequestsPendingAmount);
   }
 
   String get paymentRequestsPaidAmountFormatted {
-    if (paymentRequestsPaidAmount == null) return '0';
-    return 'ETB ${_formatNum(paymentRequestsPaidAmount!)}';
+    return formatEtb(paymentRequestsPaidAmount);
   }
 
   /// Balance available for payout request (use balance for validation).
   double get availableBalance => balance ?? 0;
 
-  static String _formatNum(double n) {
-    if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(1)}M';
-    if (n >= 1000) return '${(n / 1000).toStringAsFixed(1)}K';
-    return n.toStringAsFixed(n.truncateToDouble() == n ? 0 : 1);
-  }
+  String get earnedThisMonthFormatted => formatEtb(earnedThisMonth);
+
+  // All amounts go through formatEtb(): two decimals and thousands
+  // separators. The old formatter rounded to one decimal (or none) and
+  // shortened to "1.2K", so 0.75 ETB showed as 0.8.
+  String get paidAmountFormatted => formatEtb(paidAmount);
 }

@@ -1363,10 +1363,10 @@ void _showSocialMediaSheet(
         return Icons.camera_alt_rounded;
       case 'tiktok':
         return Icons.music_note_rounded;
-      case 'twitter / x':
-        return Icons.close_rounded;
-      case 'linkedin':
-        return Icons.work_rounded;
+      case 'whatsapp':
+        return Icons.chat_rounded;
+      case 'facebook':
+        return Icons.facebook_rounded;
       default:
         return Icons.link_rounded;
     }
@@ -1382,20 +1382,44 @@ void _showSocialMediaSheet(
         return const Color(0xFFE1306C);
       case 'tiktok':
         return const Color(0xFF010101);
-      case 'twitter / x':
-        return const Color(0xFF000000);
-      case 'linkedin':
-        return const Color(0xFF0A66C2);
+      case 'whatsapp':
+        return const Color(0xFF25D366);
+      case 'facebook':
+        return const Color(0xFF1877F2);
       default:
         return const Color(0xFF8E1B32);
     }
   }
 
+  // canLaunchUrl() returns false on Android 11+ for apps without matching
+  // <queries>, which made every tap do nothing. Launch directly instead,
+  // falling back to the in-app browser, and tell the user if both fail.
   Future<void> launch(String url) async {
-    final uri = Uri.tryParse(url);
+    var link = url.trim();
+    if (link.isEmpty) return;
+    if (!link.startsWith(RegExp(r'https?://', caseSensitive: false))) {
+      link = 'https://$link';
+    }
+    final uri = Uri.tryParse(link);
     if (uri == null) return;
-    if (await canLaunchUrl(uri)) {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
+
+    var opened = false;
+    try {
+      opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      opened = false;
+    }
+    if (!opened) {
+      try {
+        opened = await launchUrl(uri, mode: LaunchMode.platformDefault);
+      } catch (_) {
+        opened = false;
+      }
+    }
+    if (!opened && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not open $link')),
+      );
     }
   }
 

@@ -153,7 +153,17 @@ class EqubDetailPaymentFailure extends EqubDetailState {
 
 class EqubDetailLeaveLoading extends EqubDetailState {}
 
-class EqubDetailLeaveSuccess extends EqubDetailState {}
+class EqubDetailLeaveSuccess extends EqubDetailState {
+  /// True when a leave request was sent and waits for an admin; false when
+  /// the member has left straight away.
+  final bool pending;
+  final String? message;
+
+  const EqubDetailLeaveSuccess({this.pending = false, this.message});
+
+  @override
+  List<Object?> get props => [pending, message];
+}
 
 class EqubDetailLeaveFailure extends EqubDetailState {
   final Failure failure;

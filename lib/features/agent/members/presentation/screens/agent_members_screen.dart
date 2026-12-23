@@ -14,6 +14,7 @@ import 'package:niya_equb/features/agent/members/state/agent_members_state.dart'
 import 'package:niya_equb/shared/widgets/custom_text.dart';
 import 'package:niya_equb/shared/widgets/rounded_button.dart';
 import 'package:niya_equb/shared/presentation/widgets/niya_style.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 class AgentMembersScreen extends StatelessWidget {
   static const String routeName = '/agent-members';
@@ -30,8 +31,34 @@ class AgentMembersScreen extends StatelessWidget {
   }
 }
 
-class _AgentMembersView extends StatelessWidget {
+class _AgentMembersView extends StatefulWidget {
   const _AgentMembersView();
+
+  @override
+  State<_AgentMembersView> createState() => _AgentMembersViewState();
+}
+
+class _AgentMembersViewState extends State<_AgentMembersView> {
+  final _searchCtrl = TextEditingController();
+  String _query = '';
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  List<AgentMember> _filter(List<AgentMember> all) {
+    final q = _query.trim().toLowerCase();
+    if (q.isEmpty) return all;
+    return all
+        .where(
+          (m) =>
+              (m.name ?? '').toLowerCase().contains(q) ||
+              (m.phone ?? '').toLowerCase().contains(q),
+        )
+        .toList();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -48,7 +75,14 @@ class _AgentMembersView extends StatelessWidget {
         },
         builder: (ctx, state) {
           final isLoading = state is AgentMembersLoading;
-          final members = state is AgentMembersSuccess ? state.members : null;
+          final allMembers =
+              state is AgentMembersSuccess ? state.members : null;
+          final members =
+              allMembers == null ? null : _filter(allMembers);
+          final inEqub =
+              (allMembers ?? const <AgentMember>[])
+                  .where((m) => m.activeEqubs > 0)
+                  .length;
           final failure = state is AgentMembersFailure ? state.failure : null;
 
           return CustomScrollView(
@@ -70,6 +104,70 @@ class _AgentMembersView extends StatelessWidget {
                   onPressed: () => Navigator.pop(context),
                 ),
               ),
+              if (allMembers != null && allMembers.isNotEmpty)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(16.w, 12.h, 16.w, 0),
+                    child: Column(
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _SummaryPill(
+                                icon: Icons.people_rounded,
+                                value: '${allMembers.length}',
+                                label: 'ag_total_members'.tr,
+                              ),
+                            ),
+                            SizedBox(width: 10.w),
+                            Expanded(
+                              child: _SummaryPill(
+                                icon: Icons.savings_rounded,
+                                value: '$inEqub',
+                                label: 'ag_in_an_equb'.tr,
+                              ),
+                            ),
+                          ],
+                        ),
+                        SizedBox(height: 12.h),
+                        TextField(
+                          controller: _searchCtrl,
+                          onChanged: (v) => setState(() => _query = v),
+                          decoration: InputDecoration(
+                            hintText: 'ag_search_members'.tr,
+                            prefixIcon: const Icon(Icons.search_rounded),
+                            suffixIcon: _query.isEmpty
+                                ? null
+                                : IconButton(
+                                    icon: const Icon(Icons.close_rounded),
+                                    onPressed: () => setState(() {
+                                      _searchCtrl.clear();
+                                      _query = '';
+                                    }),
+                                  ),
+                            filled: true,
+                            fillColor: appColors.accentColor,
+                            contentPadding: EdgeInsets.symmetric(
+                              vertical: 12.h,
+                            ),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14.r),
+                              borderSide: BorderSide(
+                                color: appColors.borderColor!,
+                              ),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14.r),
+                              borderSide: BorderSide(
+                                color: appColors.borderColor!,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               if (isLoading)
                 SliverFillRemaining(
                   child: Center(
@@ -89,6 +187,20 @@ class _AgentMembersView extends StatelessWidget {
                       onRetry: () => context
                           .read<AgentMembersBloc>()
                           .add(AgentMembersLoadEvent()),
+                    ),
+                  ),
+                )
+              else if (members != null &&
+                  members.isEmpty &&
+                  (allMembers?.isNotEmpty ?? false))
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.all(32.w),
+                    child: CustomText(
+                      title: 'ag_no_search_results'.tr,
+                      fontSize: 14.sp,
+                      textColor: appColors.bodyTextSmallColor,
+                      textAlign: TextAlign.center,
                     ),
                   ),
                 )
@@ -148,6 +260,56 @@ class _AgentMembersView extends StatelessWidget {
             ],
           );
         },
+      ),
+    );
+  }
+}
+
+class _SummaryPill extends StatelessWidget {
+  final IconData icon;
+  final String value;
+  final String label;
+
+  const _SummaryPill({
+    required this.icon,
+    required this.value,
+    required this.label,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final appColors = colors(context);
+    return Container(
+      padding: EdgeInsets.symmetric(horizontal: 12.w, vertical: 10.h),
+      decoration: BoxDecoration(
+        color: appColors.accentColor,
+        borderRadius: BorderRadius.circular(14.r),
+        border: Border.all(color: appColors.borderColor!),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, color: appColors.primaryColor, size: 20.sp),
+          SizedBox(width: 8.w),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                CustomText(
+                  title: value,
+                  fontSize: 16.sp,
+                  fontWeight: FontWeight.w800,
+                  textColor: appColors.titleTextColor,
+                ),
+                CustomText(
+                  title: label,
+                  fontSize: 11.sp,
+                  fontWeight: FontWeight.w500,
+                  textColor: appColors.bodyTextSmallColor,
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -237,6 +399,56 @@ class _ErrorMembersState extends StatelessWidget {
   }
 }
 
+class _Tag extends StatelessWidget {
+  final String text;
+  final Color color;
+
+  const _Tag({required this.text, required this.color});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: EdgeInsets.symmetric(horizontal: 8.w, vertical: 3.h),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(99),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 10.sp,
+          fontWeight: FontWeight.w700,
+          color: color,
+        ),
+      ),
+    );
+  }
+}
+
+String _joined(String? iso) {
+  final d = DateTime.tryParse(iso ?? '');
+  if (d == null) return '';
+  const months = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+  final l = d.toLocal();
+  return '${months[l.month - 1]} ${l.day}, ${l.year}';
+}
+
+Future<void> _call(BuildContext context, String phone) async {
+  final uri = Uri(scheme: 'tel', path: phone);
+  var ok = false;
+  try {
+    ok = await launchUrl(uri);
+  } catch (_) {
+    ok = false;
+  }
+  if (!ok && context.mounted) {
+    showErrorSnackBar(context, phone);
+  }
+}
+
 class _MemberCard extends StatelessWidget {
   final AgentMember member;
   final bool isDark;
@@ -318,9 +530,36 @@ class _MemberCard extends StatelessWidget {
                     textOverflow: TextOverflow.ellipsis,
                   ),
                 ],
+                SizedBox(height: 6.h),
+                Wrap(
+                  spacing: 6.w,
+                  runSpacing: 4.h,
+                  children: [
+                    _Tag(
+                      text: member.activeEqubs > 0
+                          ? '${member.activeEqubs} ${'ag_active_equbs'.tr}'
+                          : 'ag_not_in_equb'.tr,
+                      color: member.activeEqubs > 0
+                          ? niya(context).success
+                          : niya(context).warning,
+                    ),
+                    if (_joined(member.registeredAt).isNotEmpty)
+                      _Tag(
+                        text: _joined(member.registeredAt),
+                        color: appColors.bodyTextSmallColor ??
+                            niya(context).inkSoft,
+                      ),
+                  ],
+                ),
               ],
             ),
           ),
+          if (member.phone?.trim().isNotEmpty == true)
+            IconButton(
+              tooltip: 'ag_call'.tr,
+              onPressed: () => _call(context, member.phone!.trim()),
+              icon: Icon(Icons.call_rounded, color: niya(context).success),
+            ),
         ],
       ),
     );

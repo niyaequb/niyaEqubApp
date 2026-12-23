@@ -15,7 +15,12 @@ class AgentMembersRepository {
   /// Fetches members list from api/admin/members
   ResultFuture<List<AgentMember>> fetchMembers() async {
     try {
-      final result = await dio.get(AdminEndpoints.members());
+      // per_page: the API pages at 15 by default, which hid every member
+      // after the 15th.
+      final result = await dio.get(
+        AdminEndpoints.members(),
+        queryParameters: {'per_page': 500},
+      );
       if (result.data == null) {
         throw ServerException("Unknown Error", result.statusCode);
       }
@@ -53,8 +58,10 @@ class AgentMember {
   final String? email;
   final String? registeredAt;
   final String? referralCodeUsed;
+  final int activeEqubs;
 
   const AgentMember({
+    this.activeEqubs = 0,
     this.id,
     this.name,
     this.phone,
@@ -88,6 +95,7 @@ class AgentMember {
       email: json['email']?.toString() ?? userMap?['email']?.toString(),
       registeredAt: json['registered_at']?.toString(),
       referralCodeUsed: json['referral_code_used']?.toString(),
+      activeEqubs: parseInt(json['active_equbs_count']) ?? 0,
     );
   }
 }

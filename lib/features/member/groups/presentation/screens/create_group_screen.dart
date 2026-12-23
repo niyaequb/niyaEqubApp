@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:get/get.dart';
+import 'package:intl/intl.dart';
 import 'package:niya_equb/core/init/injections.dart';
 import 'package:niya_equb/core/service/snack_bar.dart';
 import 'package:niya_equb/core/util/html_text.dart';
@@ -45,6 +47,14 @@ class _CreateGroupFormState extends State<_CreateGroupForm> {
   final _name = TextEditingController();
   final _description = TextEditingController();
   final _search = TextEditingController();
+
+  /// How many members the group needs. Optional.
+  final _maxMembers = TextEditingController();
+
+  /// When joining closes. Optional. When it passes with seats still empty,
+  /// Niya fills them, so the members who joined go into the draw at full
+  /// size without waiting for anyone else.
+  DateTime? _closeAt;
 
   List<JoinableEqub> _equbs = [];
   JoinableEqub? _equb;
@@ -111,6 +121,7 @@ class _CreateGroupFormState extends State<_CreateGroupForm> {
     _name.dispose();
     _description.dispose();
     _search.dispose();
+    _maxMembers.dispose();
     super.dispose();
   }
 
@@ -296,6 +307,9 @@ class _CreateGroupFormState extends State<_CreateGroupForm> {
             validator: (v) =>
                 (v == null || v.trim().isEmpty) ? 'Give your group a name' : null,
           ),
+          SizedBox(height: 24.h),
+
+          _seatsSection(context),
           SizedBox(height: 24.h),
 
           NiyaSectionLabel(
@@ -1021,6 +1035,118 @@ class _CreateGroupFormState extends State<_CreateGroupForm> {
     );
   }
 
+  /// "Members needed" and "Member closing time".
+  Widget _seatsSection(BuildContext context) {
+    final skin = niya(context);
+    final close = _closeAt;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        NiyaSectionLabel(
+          label: _trOr('group_seats_title', 'Members & closing time (optional)'),
+          icon: Icons.groups_rounded,
+        ),
+        SizedBox(height: 6.h),
+        _hint(_trOr(
+          'group_seats_hint',
+          'Say how many members you need and when joining closes. If seats are still empty at the closing time, Niya fills them so you can go into the draw without waiting.',
+        )),
+        SizedBox(height: 10.h),
+        NiyaField(
+          controller: _maxMembers,
+          label: _trOr('group_members_needed', 'Members needed (e.g. 3)'),
+          icon: Icons.person_rounded,
+          keyboardType: TextInputType.number,
+          inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+          validator: (v) {
+            final text = (v ?? '').trim();
+            if (text.isEmpty) {
+              return _closeAt != null
+                  ? _trOr('group_members_needed_required', 'Say how many members the group needs')
+                  : null;
+            }
+            final n = int.tryParse(text) ?? 0;
+            if (n < 1 || n > 100) {
+              return _trOr('group_members_needed_range', 'Enter a number from 1 to 100');
+            }
+            return null;
+          },
+        ),
+        SizedBox(height: 10.h),
+        Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(14.r),
+            onTap: () => _pickCloseAt(context),
+            child: Container(
+              padding: EdgeInsets.symmetric(horizontal: 14.w, vertical: 14.h),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(14.r),
+                border: Border.all(color: skin.line),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.event_rounded, size: 20.sp, color: skin.inkSoft),
+                  SizedBox(width: 10.w),
+                  Expanded(
+                    child: Text(
+                      close == null
+                          ? _trOr('group_close_at', 'Member closing time')
+                          : DateFormat('EEE d MMM yyyy · HH:mm').format(close),
+                      style: TextStyle(
+                        color: close == null ? skin.inkSoft : skin.ink,
+                        fontSize: 14.sp,
+                        fontWeight: close == null ? FontWeight.w500 : FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  if (close != null)
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(Icons.close_rounded, size: 18.sp, color: skin.inkSoft),
+                      onPressed: () => setState(() => _closeAt = null),
+                    )
+                  else
+                    Icon(Icons.chevron_right_rounded, color: skin.inkSoft),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _pickCloseAt(BuildContext context) async {
+    final now = DateTime.now();
+    final initial = _closeAt ?? now.add(const Duration(days: 1));
+
+    final day = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: DateTime(now.year, now.month, now.day),
+      lastDate: now.add(const Duration(days: 365)),
+    );
+    if (day == null || !context.mounted) return;
+
+    final time = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay.fromDateTime(initial),
+    );
+    if (time == null || !mounted) return;
+
+    final picked = DateTime(day.year, day.month, day.day, time.hour, time.minute);
+    if (!picked.isAfter(DateTime.now())) {
+      showErrorSnackBar(
+        context,
+        _trOr('group_close_at_future', 'The closing time must be in the future.'),
+      );
+      return;
+    }
+    setState(() => _closeAt = picked);
+  }
+
   /// An Equb has to be chosen and the group named before anything else is
   /// worth asking for.
   bool _validateForm() {
@@ -1049,6 +1175,11 @@ class _CreateGroupFormState extends State<_CreateGroupForm> {
       'name': _name.text.trim(),
       if (_description.text.trim().isNotEmpty)
         'description': _description.text.trim(),
+      // Members needed and when joining closes. Empty seats at the closing
+      // time are filled by Niya (company-funded seats).
+      if (int.tryParse(_maxMembers.text.trim()) != null)
+        'max_members': int.parse(_maxMembers.text.trim()),
+      if (_closeAt != null) 'members_close_at': _closeAt!.toUtc().toIso8601String(),
       // Phones only. The server resolves each number to an existing member if
       // there is one, so the app never has to know — and never has to be told.
       'invite_phones': _pendingPhones,
@@ -1265,3 +1396,9 @@ String _equbTitle(JoinableEqub equb) => planDisplayName(
   packageName: equb.packageName,
   frequencyDays: equb.frequencyDays,
 );
+
+/// [key] translated, or [english] while a language file does not have it.
+String _trOr(String key, String english) {
+  final value = key.tr;
+  return value == key ? english : value;
+}

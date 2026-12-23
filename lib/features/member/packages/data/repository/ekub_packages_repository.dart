@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dartz/dartz.dart';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 
 import 'package:niya_equb/core/init/failures.dart';
 import 'package:niya_equb/core/init/network_constant.dart';
@@ -222,12 +223,41 @@ class EkubPackagesRepository {
     }
   }
 
-  /// Refreshes membership data after drawing or leaving
-  ResultFuture<void> leaveEqub(int membershipId) async {
+  /// Leave an Equb.
+  ///
+  /// With nothing paid the member leaves straight away. With contributions
+  /// paid (and no win) the server opens a leave request for an admin to
+  /// approve instead, and the result says so with `pending: true`.
+  ResultFuture<EqubRoster> fetchRoster(int membershipId) async {
     try {
-      final result = await dio.post(MemberEndpoints.leaveEqub(membershipId));
+      final result = await dio.get(MemberEndpoints.equbRoster(membershipId));
+      final body = result.data is Map ? result.data as Map : const {};
+      final data = body['data'];
+      if (data is! Map) {
+        throw ServerException('Unknown Error', result.statusCode);
+      }
+      return Right(EqubRoster.fromJson(Map<String, dynamic>.from(data)));
+    } on DioException catch (e) {
+      return Left(ServerFailure(handleDioError(e), e.response?.statusCode));
+    } catch (e) {
+      return Left(ServerFailure(e.toString(), null));
+    }
+  }
+
+  ResultFuture<LeaveResult> leaveEqub(int membershipId, {String? reason}) async {
+    try {
+      final result = await dio.post(
+        MemberEndpoints.leaveEqub(membershipId),
+        data: {if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim()},
+      );
       if (result.statusCode == 200 || result.statusCode == 201) {
-        return const Right(null);
+        final body = result.data is Map ? result.data as Map : const {};
+        return Right(
+          LeaveResult(
+            pending: body['pending'] == true,
+            message: body['message']?.toString(),
+          ),
+        );
       }
       throw ServerException(
         result.data?['message'] ?? 'Failed to leave equb',
@@ -304,9 +334,17 @@ class EkubPackagesRepository {
   /// banks and the list changes without an app release; a client-side list
   /// would offer banks that had been switched off and miss ones that had been
   /// added.
+  ///
+  /// The phone app says so (`channel=mobile`) and is offered the banks it can
+  /// pay through itself, the EthSwitch card checkout. The mini app sends
+  /// nothing and gets the list it always has: the request it makes is
+  /// unchanged byte for byte.
   ResultFuture<List<PaymentClientConfig>> fetchPaymentProviders() async {
     try {
-      final result = await dio.get(MemberEndpoints.paymentProviders());
+      final result = await dio.get(
+        MemberEndpoints.paymentProviders(),
+        queryParameters: kIsWeb ? null : const {'channel': 'mobile'},
+      );
       final list = _unwrapList(result.data, ['providers']);
 
       return Right(
@@ -484,6 +522,29 @@ class EkubPackagesRepository {
     }
   }
 
+  /// How one contribution stands right now: 'paid', 'pending' or 'failed', or
+  /// null when the server could not be asked.
+  ///
+  /// Reading a pending contribution also makes the server ask the bank about
+  /// it once the answer has been sent, so asking this every few seconds is how
+  /// a payment in progress gets confirmed. NEVER THROWS, and gives up after a
+  /// few seconds: it is polled, and a slow answer is simply the next poll's.
+  Future<String?> contributionStatus(int paymentId) async {
+    try {
+      final result = await dio
+          .get(MemberEndpoints.equbPayment(paymentId))
+          .timeout(const Duration(seconds: 10));
+
+      final raw = result.data;
+      final row = raw is Map ? (raw['data'] ?? raw) : null;
+
+      return row is Map ? row['status']?.toString().toLowerCase() : null;
+    } catch (e) {
+      logger('contributionStatus($paymentId): $e');
+      return null;
+    }
+  }
+
   /// Settles several contributions under one bank transaction.
   ///
   /// A member who holds places for "My Responsibility People" owes one
@@ -502,6 +563,7 @@ class EkubPackagesRepository {
     required List<int> membershipIds,
     required String paymentDate,
     required String provider,
+    List<String>? paymentDates,
     String? customerIdentifier,
   }) async {
     try {
@@ -511,6 +573,10 @@ class EkubPackagesRepository {
         'equb_membership_ids': membershipIds,
         'payment_method': provider,
         'payment_date': paymentDate,
+        // Several days in one charge. Sent only when there is more than one,
+        // so a single-day payment is byte-for-byte what it always was.
+        if (paymentDates != null && paymentDates.length > 1)
+          'payment_dates': paymentDates,
         if (identifier != null && identifier.isNotEmpty)
           'customer_identifier': identifier,
       };
@@ -565,6 +631,11 @@ class PaymentSession {
   final double? totalAmount;
   final int? contributions;
 
+  /// The contribution rows this order pays for, read from the create response.
+  /// Used to ask the server how the payment is going while a hosted checkout
+  /// is open (see WebCheckoutBridge). Empty when the response carries none.
+  final List<int> paymentIds;
+
   const PaymentSession({
     required this.orderPayload,
     required this.authPayload,
@@ -573,6 +644,7 @@ class PaymentSession {
     this.client,
     this.totalAmount,
     this.contributions,
+    this.paymentIds = const <int>[],
   });
 
   /// Reads a session out of a create-payment response, or null if the response
@@ -593,6 +665,23 @@ class PaymentSession {
     final total = raw['total_amount'];
     final client = raw['client'];
 
+    // `data` is the contribution itself on a single payment and a list of
+    // them on a batch. Only the ids are kept.
+    final ids = <int>[];
+    void takeId(dynamic row) {
+      if (row is! Map) return;
+      final id = row['id'];
+      final parsed = id is int ? id : int.tryParse('${id ?? ''}');
+      if (parsed != null) ids.add(parsed);
+    }
+
+    final rows = raw['data'];
+    if (rows is List) {
+      rows.forEach(takeId);
+    } else {
+      takeId(rows);
+    }
+
     return PaymentSession(
       orderPayload: Map<String, dynamic>.from(order),
       authPayload: auth is Map
@@ -609,6 +698,7 @@ class PaymentSession {
       contributions: raw['contributions'] is int
           ? raw['contributions'] as int
           : int.tryParse(raw['contributions']?.toString() ?? ''),
+      paymentIds: List<int>.unmodifiable(ids),
     );
   }
 }
@@ -883,6 +973,110 @@ class EqubGroup {
   }
 }
 
+/// The members of a group, without names: "Member 1", "Member 2 (You)"…
+class EqubRoster {
+  final String? groupName;
+  final int total;
+  final List<EqubRosterSeat> members;
+
+  const EqubRoster({this.groupName, required this.total, required this.members});
+
+  factory EqubRoster.fromJson(Map<String, dynamic> json) {
+    final list = (json['members'] as List? ?? const [])
+        .whereType<Map>()
+        .map((m) => EqubRosterSeat.fromJson(Map<String, dynamic>.from(m)))
+        .toList(growable: false);
+    return EqubRoster(
+      groupName: json['group_name']?.toString(),
+      total: json['total'] is int ? json['total'] as int : int.tryParse('${json['total']}') ?? list.length,
+      members: list,
+    );
+  }
+}
+
+class EqubRosterSeat {
+  final int position;
+
+  /// The signed-in member's own seat.
+  final bool isYou;
+
+  /// A seat they pay for (their own, or one under My Responsibility People).
+  final bool isYours;
+
+  const EqubRosterSeat({required this.position, this.isYou = false, this.isYours = false});
+
+  factory EqubRosterSeat.fromJson(Map<String, dynamic> json) => EqubRosterSeat(
+    position: json['position'] is int ? json['position'] as int : int.tryParse('${json['position']}') ?? 0,
+    isYou: json['is_you'] == true,
+    isYours: json['is_yours'] == true,
+  );
+}
+
+/// What the server said about a leave.
+class LeaveResult {
+  /// True when a leave request was opened and is waiting for an admin.
+  final bool pending;
+  final String? message;
+
+  const LeaveResult({required this.pending, this.message});
+}
+
+/// What leaving would return: what was paid, the company fee, the refund.
+class LeavePreview {
+  final double paidAmount;
+  final double feePercent;
+  final double feeAmount;
+  final double refundAmount;
+
+  const LeavePreview({
+    required this.paidAmount,
+    required this.feePercent,
+    required this.feeAmount,
+    required this.refundAmount,
+  });
+
+  static double _num(Object? v) =>
+      v is num ? v.toDouble() : double.tryParse('${v ?? ''}') ?? 0;
+
+  factory LeavePreview.fromJson(Map<String, dynamic> json) => LeavePreview(
+    paidAmount: _num(json['paid_amount']),
+    feePercent: _num(json['fee_percent']),
+    feeAmount: _num(json['fee_amount']),
+    refundAmount: _num(json['refund_amount']),
+  );
+}
+
+/// A leave request the member has made.
+class LeaveRequestInfo {
+  final int? id;
+
+  /// pending | rejected (approved places are no longer active).
+  final String status;
+  final LeavePreview amounts;
+  final String? requestedAt;
+  final String? adminNote;
+
+  const LeaveRequestInfo({
+    this.id,
+    required this.status,
+    required this.amounts,
+    this.requestedAt,
+    this.adminNote,
+  });
+
+  bool get isPending => status == 'pending';
+  bool get isRejected => status == 'rejected';
+
+  factory LeaveRequestInfo.fromJson(Map<String, dynamic> json) =>
+      LeaveRequestInfo(
+        id: json['id'] is int ? json['id'] as int : int.tryParse('${json['id']}'),
+        status: json['status']?.toString() ?? 'pending',
+        amounts: LeavePreview.fromJson(json),
+        requestedAt: json['requested_at']?.toString(),
+        adminNote: json['admin_note']?.toString(),
+      );
+}
+
 /// User's joined equb membership from api/member/equb-memberships
 class EqubMembership {
   final int? id;
@@ -912,6 +1106,18 @@ class EqubMembership {
   final bool? serverCanLeave;
   final String? exitBlockReason;
   final bool hasReceivedPayout;
+
+  /// Leaving now needs an admin's approval (money has been paid in).
+  final bool leaveNeedsApproval;
+
+  /// What leaving would return right now, from the server.
+  final LeavePreview? leavePreview;
+
+  /// The member's leave request, while it is pending (or was just rejected).
+  final LeaveRequestInfo? leaveRequest;
+
+  /// A company-funded seat (filled when the group's joining closed).
+  final bool isCompanySeat;
 
   /// True when this row is a place held for someone with no Niya account —
   /// "My Responsibility People". It owes a contribution every round like any
@@ -954,6 +1160,10 @@ class EqubMembership {
     this.serverCanLeave,
     this.exitBlockReason,
     this.hasReceivedPayout = false,
+    this.leaveNeedsApproval = false,
+    this.leavePreview,
+    this.leaveRequest,
+    this.isCompanySeat = false,
     this.isResponsibilitySeat = false,
     this.displayName,
     this.sponsorName,
@@ -1071,6 +1281,18 @@ class EqubMembership {
       exitBlockReason: json['exit_block_reason']?.toString(),
       hasReceivedPayout:
           json['has_received_payout'] == true || json['has_won'] == true,
+      leaveNeedsApproval: json['leave_needs_approval'] == true,
+      leavePreview: json['leave_preview'] is Map
+          ? LeavePreview.fromJson(
+              Map<String, dynamic>.from(json['leave_preview'] as Map),
+            )
+          : null,
+      leaveRequest: json['leave_request'] is Map
+          ? LeaveRequestInfo.fromJson(
+              Map<String, dynamic>.from(json['leave_request'] as Map),
+            )
+          : null,
+      isCompanySeat: json['is_company_seat'] == true,
       isResponsibilitySeat: json['is_responsibility_seat'] == true,
       displayName: json['display_name']?.toString(),
       sponsorName: json['sponsor_name']?.toString(),
@@ -1137,7 +1359,12 @@ class EqubMembership {
   /// enforcement — the API refuses on its own — so the worst outcome here is
   /// a request that comes back with a clear reason, not a member walking out
   /// with the pot.
+  /// A leave request is waiting for an admin. The Equb screen then shows
+  /// "pending" instead of Pay and the payment calendar.
+  bool get isLeavePending => leaveRequest?.isPending == true;
+
   bool get canLeaveEqub {
+    if (isLeavePending) return false;
     if (serverCanLeave != null) return serverCanLeave!;
     if (hasReceivedPayout) return false;
     return (contributedAmount ?? 0) <= 0;
@@ -1201,6 +1428,12 @@ class EqubPayment {
   /// bank knows the payment by.
   final String? batchReference;
 
+  /// When a new payment for this date will be accepted, on THIS phone's
+  /// clock. The server sends seconds-from-now (retry_in_seconds), and it is
+  /// added to the moment the answer arrived, so a phone whose clock is set
+  /// wrong still counts down the right amount. Null unless still pending.
+  final DateTime? retryAt;
+
   EqubPayment({
     this.id,
     this.amount,
@@ -1209,7 +1442,15 @@ class EqubPayment {
     this.createdAt,
     this.reference,
     this.batchReference,
+    this.retryAt,
   });
+
+  /// When the member tried to pay, in the phone's own time zone.
+  DateTime? get attemptedAt {
+    final raw = createdAt;
+    if (raw == null || raw.isEmpty) return null;
+    return DateTime.tryParse(raw)?.toLocal();
+  }
 
   factory EqubPayment.fromJson(Map<String, dynamic> json) {
     var amt = json['amount'];
@@ -1228,7 +1469,16 @@ class EqubPayment {
       createdAt: json['created_at']?.toString(),
       reference: json['reference']?.toString(),
       batchReference: json['batch_reference']?.toString(),
+      retryAt: _retryAt(json['retry_in_seconds']),
     );
+  }
+
+  static DateTime? _retryAt(Object? seconds) {
+    final value = seconds is num
+        ? seconds.toInt()
+        : int.tryParse(seconds?.toString() ?? '');
+    if (value == null || value < 0) return null;
+    return DateTime.now().add(Duration(seconds: value));
   }
 
   bool get isPaid =>

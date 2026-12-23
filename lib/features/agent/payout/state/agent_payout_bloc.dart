@@ -19,11 +19,22 @@ class AgentPayoutBloc extends Bloc<AgentPayoutEvent, AgentPayoutState> {
   ) async {
     emit(AgentPayoutLoading());
 
-    final profileResult = await repository.fetchProfile();
-    final hasBankInfo = profileResult.fold(
-      (f) => false,
-      (user) => repository.hasBankInfo(user),
-    );
+    // The agent's own bank account (agent/profile), with the user profile as
+    // a fallback for older servers.
+    final bankResult = await repository.fetchBank();
+    AgentBank? bank = bankResult.fold((f) => null, (b) => b);
+    if (bank == null) {
+      final profileResult = await repository.fetchProfile();
+      bank = profileResult.fold(
+        (f) => null,
+        (user) => AgentBank(
+          bankName: user.bankName,
+          accountNumber: user.accountNumber,
+          accountHolderName: user.accountHolderName,
+        ),
+      );
+    }
+    final hasBankInfo = bank?.isComplete ?? false;
 
     final dashboardResult = await repository.fetchDashboard();
     final statusFilter = event.statusFilter ?? 'all';
@@ -52,6 +63,7 @@ class AgentPayoutBloc extends Bloc<AgentPayoutEvent, AgentPayoutState> {
       dashboard: dashboard,
       payments: payments,
       hasBankInfo: hasBankInfo,
+      bank: bank,
       statusFilter: statusFilter,
     ));
   }

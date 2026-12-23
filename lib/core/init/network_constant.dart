@@ -86,12 +86,21 @@ class MemberEndpoints {
   static String equbGroupDetail(int id) => 'member/equb-groups/$id';
   static String equbMemberships() => 'member/equb-memberships';
   static String leaveEqub(int id) => 'member/equb-memberships/$id/leave';
+  static String equbRoster(int id) => 'member/equb-memberships/$id/roster';
   static String equbDraws() => 'member/equb-draws';
   static String equbPayments() => 'member/equb-payments';
+
+  /// One contribution. Reading it also makes the server ask the bank about it
+  /// when it is still pending, which is how a payment in progress is confirmed.
+  static String equbPayment(int id) => 'member/equb-payments/$id';
 
   /// Settles several contributions in one charge: the member's own place plus
   /// every place they hold for someone under "My Responsibility People".
   static String equbPaymentsBatch() => 'member/equb-payments/batch';
+
+  /// Live draws the member can watch right now, and one live draw's wheel.
+  static String liveDrawsActive() => 'member/live-draws/active';
+  static String liveDraw(int id) => 'member/live-draws/$id';
 
   /// The banks a member can pay through, and how to reach each one's app.
   ///
@@ -111,6 +120,9 @@ class MemberEndpoints {
 
 class AgentEndpoints {
   static String dashboard() => 'agent/dashboard';
+  static String analytics() => 'agent/analytics';
+  static String profile() => 'agent/profile';
+  static String cancelPayment(int id) => 'agent/payments/$id/cancel';
   static String members() => 'agent/members';
   static String payments() => 'agent/payments';
 }

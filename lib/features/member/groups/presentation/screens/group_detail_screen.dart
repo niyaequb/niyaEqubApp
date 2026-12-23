@@ -14,6 +14,7 @@ import 'package:niya_equb/features/member/groups/state/group_detail_bloc.dart';
 import 'package:niya_equb/features/member/groups/state/group_detail_event.dart';
 import 'package:niya_equb/features/member/groups/state/group_detail_state.dart';
 import 'package:niya_equb/shared/presentation/widgets/niya_night_theme.dart';
+import 'package:niya_equb/features/member/payments/presentation/widgets/payment_progress_bar.dart';
 import 'package:niya_equb/shared/presentation/widgets/niya_style.dart';
 import 'package:niya_equb/shared/widgets/skeleton.dart';
 import 'package:share_plus/share_plus.dart';
@@ -299,6 +300,14 @@ class _GroupDetailViewState extends State<_GroupDetailView>
               color: _danger(context),
               text: group.rejectionReason!,
             ),
+
+          // The member's OWN standing in this group (the card below is the
+          // whole group's). Nothing shows until they hold a place.
+          GroupPaymentBar(
+            groupId: widget.groupId,
+            compact: false,
+            cardTitle: 'My payments'.tr,
+          ),
 
           LedgerSummaryCard(
             totals: totals,

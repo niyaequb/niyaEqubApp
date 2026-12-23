@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:niya_equb/shared/presentation/widgets/bank_picker.dart';
 import 'package:niya_equb/core/init/failures.dart';
 import 'package:niya_equb/core/util/logger.dart';
 import 'package:niya_equb/features/member/packages/data/repository/ekub_packages_repository.dart';
@@ -17,6 +19,31 @@ class EqubDetailBloc extends Bloc<EqubDetailEvent, EqubDetailState> {
   List<String> _candidates = [];
   Timer? _drawTimer;
 
+  /// Where confirming the member's last payment stands. Carried onto every
+  /// [EqubDetailSuccess] this bloc emits, so a reload in the middle of a watch
+  /// (pull to refresh, a push notification) does not drop the banner.
+  SettlementWatch _settlement = SettlementWatch.none;
+
+  /// Bumped by every new watch, so an older one still waiting stops instead
+  /// of reporting on a payment the member has since moved on from.
+  int _watchId = 0;
+
+  /// The wait before each read while confirming a payment. The server asks
+  /// the bank AFTER it has answered a read, so each read carries the bank's
+  /// answer to the one before. About a minute in all, front-loaded: a payment
+  /// the member has just finished is usually decided in the first few reads.
+  static const List<Duration> _watchSchedule = [
+    Duration(seconds: 2),
+    Duration(seconds: 3),
+    Duration(seconds: 4),
+    Duration(seconds: 5),
+    Duration(seconds: 6),
+    Duration(seconds: 8),
+    Duration(seconds: 10),
+    Duration(seconds: 12),
+    Duration(seconds: 15),
+  ];
+
   EqubDetailBloc({required this.repository}) : super(EqubDetailInitial()) {
     on<EqubDetailLoadEvent>(_onLoad);
     on<EqubDetailInitiatePaymentEvent>(_onInitiatePayment);
@@ -25,6 +52,20 @@ class EqubDetailBloc extends Bloc<EqubDetailEvent, EqubDetailState> {
     on<EqubDetailDrawCompletedEvent>(_onDrawCompleted);
     on<EqubDetailDrawTimeoutEvent>(_onDrawTimeout);
     on<EqubDetailLeaveEvent>(_onLeave);
+
+    // Confirming a payment after the member comes back from paying. The Equb
+    // screen has always sent these events, but no handler was ever committed
+    // for them, so a payment never showed "Confirming your payment" and the
+    // screen did not refresh on its own afterwards.
+    //
+    // Phone app only, deliberately. The mini app (web, inside the Dashen
+    // SuperApp) is built from this same file, and it keeps exactly the
+    // behaviour it has today until it is deliberately given this too: remove
+    // the kIsWeb check, re-sync and test it in the SuperApp first.
+    if (!kIsWeb) {
+      on<EqubDetailAwaitSettlementEvent>(_onAwaitSettlement);
+      on<EqubDetailSettlementSeenEvent>(_onSettlementSeen);
+    }
   }
 
   Future<void> _onLeave(
@@ -35,7 +76,7 @@ class EqubDetailBloc extends Bloc<EqubDetailEvent, EqubDetailState> {
     final result = await repository.leaveEqub(event.membershipId);
     result.fold(
       (failure) => emit(EqubDetailLeaveFailure(failure)),
-      (_) => emit(EqubDetailLeaveSuccess()),
+      (r) => emit(EqubDetailLeaveSuccess(pending: r.pending, message: r.message)),
     );
   }
 
@@ -49,15 +90,10 @@ class EqubDetailBloc extends Bloc<EqubDetailEvent, EqubDetailState> {
     }
 
     final detailFuture = repository.fetchEqubGroupDetail(event.groupId);
-    final rateFuture = repository.fetchExchangeRate();
     final activeDataFuture = PreferencesService.getActiveDraw(event.groupId);
 
     final detailResult = await detailFuture;
-    final rateResult = await rateFuture;
     final activeData = await activeDataFuture;
-
-    double? exchangeRate;
-    rateResult.fold((_) {}, (r) => exchangeRate = r);
 
     detailResult.fold((failure) => emit(EqubDetailFailure(failure)), (group) {
       // Extract payments and draws from the first membership
@@ -191,7 +227,8 @@ class EqubDetailBloc extends Bloc<EqubDetailEvent, EqubDetailState> {
           isDrawing: isCurrentlyDrawing,
           winnerName: _winnerName,
           candidates: currentCandidates,
-          exchangeRate: exchangeRate,
+          // Always none on web, where no watch runs: see the constructor.
+          settlement: _settlement,
         ),
       );
     });
@@ -236,6 +273,7 @@ class EqubDetailBloc extends Bloc<EqubDetailEvent, EqubDetailState> {
     final result = await repository.initiateBatchEqubPayment(
       membershipIds: event.membershipIds,
       paymentDate: event.paymentDate,
+      paymentDates: event.paymentDates,
       provider: provider,
     );
 
@@ -282,6 +320,16 @@ class EqubDetailBloc extends Bloc<EqubDetailEvent, EqubDetailState> {
         banks = banks
             .where((bank) => bank.slug.trim().isNotEmpty)
             .toList(growable: false);
+
+        // Phone app: only the banks that are live on the phone (EthSwitch for
+        // now; the rest are still in testing), and the member is always asked,
+        // because the sheet also offers the Dashen SuperApp. The mini app is
+        // unchanged — phoneLiveBanks() returns its list as it is.
+        if (!kIsWeb) {
+          banks = phoneLiveBanks(banks);
+          emit(EqubDetailPaymentChooseBank(banks, event));
+          return null;
+        }
 
         if (banks.isEmpty) {
           // No bank is configured, so there is nothing to charge through. Said
@@ -403,6 +451,127 @@ class EqubDetailBloc extends Bloc<EqubDetailEvent, EqubDetailState> {
       await PreferencesService.clearActiveDraw(currentState.group.id!);
       add(EqubDetailLoadEvent(currentState.group.id!, isSilent: true));
     }
+  }
+
+  /// Watch for the bank to decide a payment the member has just made.
+  ///
+  /// Puts the "Confirming your payment" banner up straight away, then re-reads
+  /// the Equb on [_watchSchedule] until the contribution behind
+  /// [EqubDetailAwaitSettlementEvent.reference] is paid or declined. Each read
+  /// also makes the server ask the bank (EthSwitch or Dashen) about it.
+  ///
+  /// Ends in one of:
+  ///   confirmed     the bank confirmed it; the screen says so once
+  ///   failed        the bank declined it; the screen says so once
+  ///   stillPending  no answer within the watch; the server keeps asking on
+  ///                 its own and the row updates when it lands
+  ///   none          the same, when the event asked to stay quiet
+  ///
+  /// A silent watch ([EqubDetailAwaitSettlementEvent.silent]) shows no banner
+  /// and ends in confirmed or none: the member hears only good news.
+  Future<void> _onAwaitSettlement(
+    EqubDetailAwaitSettlementEvent event,
+    Emitter<EqubDetailState> emit,
+  ) async {
+    final watch = ++_watchId;
+    final reference = event.reference.trim();
+
+    // A reload rather than a copyWith: right after a payment the state is a
+    // payment state, not the Equb, and this puts the Equb back with the
+    // banner up in one step.
+    _settlement = reference.isEmpty || event.silent
+        ? SettlementWatch.none
+        : SettlementWatch.confirming;
+    await _onLoad(EqubDetailLoadEvent(event.groupId, isSilent: true), emit);
+
+    if (reference.isEmpty || isClosed || watch != _watchId) return;
+
+    // Already decided on the server: the usual case for a card payment, whose
+    // in-app page closes only once the server has EthSwitch's answer. Said at
+    // once rather than after the first wait.
+    final loaded = state;
+    if (loaded is EqubDetailSuccess) {
+      final known = _outcomeFor(loaded.group, reference);
+      if (known != null) {
+        logger('EqubDetailBloc: payment $reference already settled as $known');
+        _settlement = _toShow(known, event);
+        emit(loaded.copyWith(settlement: _settlement));
+        return;
+      }
+    }
+
+    for (final wait in _watchSchedule) {
+      await Future<void>.delayed(wait);
+      if (isClosed || watch != _watchId) return;
+
+      final result = await repository.fetchEqubGroupDetail(event.groupId);
+      if (isClosed || watch != _watchId) return;
+
+      final outcome = result.fold<SettlementWatch?>(
+        (_) => null,
+        (group) => _outcomeFor(group, reference),
+      );
+
+      if (outcome != null) {
+        logger('EqubDetailBloc: payment $reference settled as $outcome');
+        _settlement = _toShow(outcome, event);
+        await _onLoad(EqubDetailLoadEvent(event.groupId, isSilent: true), emit);
+        return;
+      }
+    }
+
+    if (isClosed || watch != _watchId) return;
+
+    logger('EqubDetailBloc: payment $reference still unconfirmed after the watch');
+    _settlement = event.quietIfUnresolved || event.silent
+        ? SettlementWatch.none
+        : SettlementWatch.stillPending;
+    await _onLoad(EqubDetailLoadEvent(event.groupId, isSilent: true), emit);
+  }
+
+  /// What to tell the member about [outcome]. A silent watch speaks only to
+  /// confirm a payment: a declined one there is a page the member closed.
+  SettlementWatch _toShow(
+    SettlementWatch outcome,
+    EqubDetailAwaitSettlementEvent event,
+  ) {
+    if (event.silent && outcome != SettlementWatch.confirmed) {
+      return SettlementWatch.none;
+    }
+    return outcome;
+  }
+
+  /// The screen has shown the outcome; put the watch back to rest.
+  void _onSettlementSeen(
+    EqubDetailSettlementSeenEvent event,
+    Emitter<EqubDetailState> emit,
+  ) {
+    _settlement = SettlementWatch.none;
+
+    final current = state;
+    if (current is EqubDetailSuccess &&
+        current.settlement != SettlementWatch.none) {
+      emit(current.copyWith(settlement: SettlementWatch.none));
+    }
+  }
+
+  /// Paid or declined, from the contribution rows behind one bank order, or
+  /// null while the bank has not decided.
+  ///
+  /// A batch settles together, so one paid row means the order was paid; it
+  /// counts as declined only when every row is.
+  SettlementWatch? _outcomeFor(EqubGroup group, String reference) {
+    final rows = [
+      for (final membership in group.memberships ?? const <EqubMembership>[])
+        for (final payment in membership.payments ?? const <EqubPayment>[])
+          if (payment.belongsTo(reference)) payment,
+    ];
+
+    if (rows.isEmpty) return null;
+    if (rows.any((payment) => payment.isPaid)) return SettlementWatch.confirmed;
+    if (rows.every((payment) => payment.isFailed)) return SettlementWatch.failed;
+
+    return null;
   }
 
   @override

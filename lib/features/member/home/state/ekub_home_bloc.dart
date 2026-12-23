@@ -80,13 +80,9 @@ class EkubHomeBloc extends Bloc<EkubHomeEvent, EkubHomeState> {
 
   /// Keeps the top of the home screen populated when the API returns nothing.
   HomePromotions _withFallbacks(HomePromotions promotions) {
-    final facts = promotions.companyFacts.isNotEmpty
-        ? promotions.companyFacts
-        : [
-            CompanyFact(id: 1, label: 'Members'.tr, value: '10k+'),
-            CompanyFact(id: 2, label: 'Founded'.tr, value: '2022'),
-            CompanyFact(id: 3, label: 'Verified'.tr, value: '100%'),
-          ];
+    // Company facts were removed from the home screen (Dec 2026), so none
+    // are carried, from the server or as placeholders.
+    const facts = <CompanyFact>[];
 
     // Every copy made here carries the slide duration across; building a
     // fresh HomePromotions without it would put the carousel back on the

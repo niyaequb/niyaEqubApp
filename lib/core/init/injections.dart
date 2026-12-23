@@ -8,6 +8,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 final sl = GetIt.instance;
 
 Future<void> initInjections() async {
+  // Start-up may run a second time in the same process (the crash screen's
+  // "Continue to the app"). Re-registering then replaces the old instance
+  // instead of throwing "already registered inside GetIt".
+  sl.allowReassignment = true;
   await initSharedPrefsInjections();
   await initDioInjections();
   await initAuthInjections();

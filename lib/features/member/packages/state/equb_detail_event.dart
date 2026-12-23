@@ -57,6 +57,11 @@ class EqubDetailInitiateBatchPaymentEvent extends EqubDetailEvent {
   final List<int> membershipIds;
   final String paymentDate;
 
+  /// Several days paid in one charge (`yyyy-MM-dd`, oldest first), or null
+  /// for the single [paymentDate]. The server makes one contribution per
+  /// place per day.
+  final List<String>? paymentDates;
+
   /// Which bank to pay through, or null to let the bloc work it out. See
   /// [EqubDetailInitiatePaymentEvent.provider].
   final String? provider;
@@ -64,6 +69,7 @@ class EqubDetailInitiateBatchPaymentEvent extends EqubDetailEvent {
   const EqubDetailInitiateBatchPaymentEvent({
     required this.membershipIds,
     required this.paymentDate,
+    this.paymentDates,
     this.provider,
   });
 
@@ -71,11 +77,12 @@ class EqubDetailInitiateBatchPaymentEvent extends EqubDetailEvent {
       EqubDetailInitiateBatchPaymentEvent(
         membershipIds: membershipIds,
         paymentDate: paymentDate,
+        paymentDates: paymentDates,
         provider: provider,
       );
 
   @override
-  List<Object?> get props => [membershipIds, paymentDate, provider];
+  List<Object?> get props => [membershipIds, paymentDate, paymentDates, provider];
 }
 
 class EqubDetailDrawStartedEvent extends EqubDetailEvent {
@@ -129,14 +136,21 @@ class EqubDetailAwaitSettlementEvent extends EqubDetailEvent {
   /// server after a reload, where it may be an attempt the member cancelled.
   final bool quietIfUnresolved;
 
+  /// When true, nothing is shown while the watch runs, and the member hears
+  /// only if the payment turns out to have gone through. For a card payment
+  /// page the member closed: almost always a payment they chose not to make,
+  /// but worth a quiet look in case it went through just before.
+  final bool silent;
+
   const EqubDetailAwaitSettlementEvent({
     required this.groupId,
     required this.reference,
     this.quietIfUnresolved = false,
+    this.silent = false,
   });
 
   @override
-  List<Object?> get props => [groupId, reference, quietIfUnresolved];
+  List<Object?> get props => [groupId, reference, quietIfUnresolved, silent];
 }
 
 /// The banner has been shown; put the watch back to rest.

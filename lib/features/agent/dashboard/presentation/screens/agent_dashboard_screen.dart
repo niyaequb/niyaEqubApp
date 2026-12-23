@@ -5,18 +5,22 @@ import 'package:share_plus/share_plus.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:hive_flutter/hive_flutter.dart';
+import 'package:niya_equb/core/config/app_color.dart';
 import 'package:niya_equb/core/config/app_theme.dart';
 import 'package:niya_equb/core/service/snack_bar.dart';
 import 'package:niya_equb/core/constants/hive_constants.dart';
 import 'package:niya_equb/core/service/shared_preference_service.dart';
 import 'package:niya_equb/core/init/injections.dart';
+import 'package:niya_equb/features/agent/dashboard/data/repository/agent_dashboard_repository.dart';
 import 'package:niya_equb/features/agent/dashboard/state/agent_add_member_bloc.dart';
 import 'package:niya_equb/features/agent/dashboard/state/agent_add_member_event.dart';
 import 'package:niya_equb/features/agent/dashboard/state/agent_add_member_state.dart';
 import 'package:niya_equb/features/agent/dashboard/state/agent_dashboard_bloc.dart';
 import 'package:niya_equb/features/agent/dashboard/state/agent_dashboard_event.dart';
 import 'package:niya_equb/features/agent/dashboard/state/agent_dashboard_state.dart';
-import 'package:niya_equb/features/agent/members/presentation/screens/agent_members_screen.dart';
+import 'package:niya_equb/features/agent/stats/data/agent_analytics.dart';
+import 'package:niya_equb/features/agent/stats/presentation/screens/agent_stats_screen.dart';
+import 'package:niya_equb/features/agent/stats/presentation/widgets/agent_charts.dart';
 import 'package:niya_equb/shared/widgets/custom_text.dart';
 import 'package:niya_equb/shared/widgets/custom_text_field.dart';
 import 'package:niya_equb/shared/widgets/custom_phone_field.dart';
@@ -27,6 +31,23 @@ class AgentDashboardScreen extends StatelessWidget {
   const AgentDashboardScreen({super.key, this.onNavigateToPayout});
 
   final VoidCallback? onNavigateToPayout;
+
+  /// Opens a card's detail page. Coming back refreshes the dashboard, and
+  /// "Withdraw" on the Balance page jumps to the Payout tab.
+  Future<void> _openStats(
+    BuildContext context,
+    AgentStatType type, [
+    AgentPeriod period = AgentPeriod.month,
+  ]) async {
+    final bloc = context.read<AgentDashboardBloc>();
+    final result = await Navigator.of(context).push<String>(
+      MaterialPageRoute(
+        builder: (_) => AgentStatsScreen(type: type, initialPeriod: period),
+      ),
+    );
+    bloc.add(AgentDashboardLoadEvent());
+    if (result == 'withdraw') onNavigateToPayout?.call();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -127,28 +148,48 @@ class AgentDashboardScreen extends StatelessWidget {
                             ),
                           )
                         else ...[
+                          if (data != null && !data.isActive) ...[
+                            _InactiveNotice(),
+                            SizedBox(height: 12.h),
+                          ],
+                          _BalanceHero(
+                            balance: data?.balanceFormatted ?? formatEtb(0),
+                            pending: data?.pendingCommissionFormatted ??
+                                formatEtb(0),
+                            onWithdraw: () => onNavigateToPayout?.call(),
+                          ),
+                          SizedBox(height: 12.h),
+                          _PeriodStrip(
+                            onOpen: (type, period) => _openStats(
+                              context,
+                              type,
+                              period,
+                            ),
+                          ),
+                          SizedBox(height: 12.h),
                           Row(
                             children: [
                               Expanded(
                                 child: _StatCard(
                                   label: 'total_earned'.tr,
-                                  value: data?.totalCommissionFormatted ?? '0',
+                                  value: data?.totalCommissionFormatted ??
+                                      formatEtb(0),
                                   icon: Icons.monetization_on_rounded,
+                                  onTap: () => _openStats(
+                                    context,
+                                    AgentStatType.earned,
+                                  ),
                                 ),
                               ),
                               SizedBox(width: 12.w),
                               Expanded(
-                                child: InkWell(
-                                  onTap: () => Navigator.pushNamed(
+                                child: _StatCard(
+                                  label: 'members_referred'.tr,
+                                  value: data?.membersReferredFormatted ?? '0',
+                                  icon: Icons.people_rounded,
+                                  onTap: () => _openStats(
                                     context,
-                                    AgentMembersScreen.routeName,
-                                  ),
-                                  borderRadius: BorderRadius.circular(16.r),
-                                  child: _StatCard(
-                                    label: 'members_referred'.tr,
-                                    value:
-                                        data?.membersReferredFormatted ?? '0',
-                                    icon: Icons.people_rounded,
+                                    AgentStatType.members,
                                   ),
                                 ),
                               ),
@@ -159,18 +200,26 @@ class AgentDashboardScreen extends StatelessWidget {
                             children: [
                               Expanded(
                                 child: _StatCard(
-                                  label: 'pending'.tr,
-                                  value:
-                                      data?.pendingCommissionFormatted ?? '0',
+                                  label: 'ag_pending_approval'.tr,
+                                  value: data?.pendingCommissionFormatted ??
+                                      formatEtb(0),
                                   icon: Icons.schedule_rounded,
+                                  onTap: () => _openStats(
+                                    context,
+                                    AgentStatType.earned,
+                                  ),
                                 ),
                               ),
                               SizedBox(width: 12.w),
                               Expanded(
                                 child: _StatCard(
                                   label: 'balance'.tr,
-                                  value: data?.balanceFormatted ?? '0',
+                                  value: data?.balanceFormatted ?? formatEtb(0),
                                   icon: Icons.account_balance_wallet_rounded,
+                                  onTap: () => _openStats(
+                                    context,
+                                    AgentStatType.balance,
+                                  ),
                                 ),
                               ),
                             ],
@@ -180,11 +229,16 @@ class AgentDashboardScreen extends StatelessWidget {
                             children: [
                               Expanded(
                                 child: _StatCard(
-                                  label: 'payment_requests_paid'.tr,
-                                  value:
-                                      data?.paymentRequestsPaidAmountFormatted ??
-                                      '0',
+                                  label: 'ag_paid_out'.tr,
+                                  // Includes commissions an admin marked
+                                  // "Paid" directly, not only paid requests.
+                                  value: data?.paidAmountFormatted ??
+                                      formatEtb(0),
                                   icon: Icons.check_circle_rounded,
+                                  onTap: () => _openStats(
+                                    context,
+                                    AgentStatType.paid,
+                                  ),
                                 ),
                               ),
                               SizedBox(width: 12.w),
@@ -202,32 +256,6 @@ class AgentDashboardScreen extends StatelessWidget {
                                 ),
                               ),
                             ],
-                          ),
-                          SizedBox(height: 24.h),
-                          CustomText(
-                            title: 'quick_actions'.tr,
-                            fontSize: 16.sp,
-                            fontWeight: FontWeight.w800,
-                            textColor: appColors.titleTextColor,
-                          ),
-                          SizedBox(height: 12.h),
-                          _QuickActionTile(
-                            icon: Icons.qr_code_rounded,
-                            title: 'share_referral_code'.tr,
-                            subtitle: 'share_referral_subtitle'.tr,
-                            onTap: () {
-                              _showReferralCodeSheet(
-                                context,
-                                data?.referralCode ?? '—',
-                              );
-                            },
-                          ),
-                          SizedBox(height: 10.h),
-                          _QuickActionTile(
-                            icon: Icons.receipt_long_rounded,
-                            title: 'commission_history'.tr,
-                            subtitle: 'commission_history_subtitle'.tr,
-                            onTap: () => onNavigateToPayout?.call(),
                           ),
                         ],
                       ],
@@ -666,11 +694,13 @@ class _StatCard extends StatelessWidget {
   final String label;
   final String value;
   final IconData icon;
+  final VoidCallback? onTap;
 
   const _StatCard({
     required this.label,
     required this.value,
     required this.icon,
+    this.onTap,
   });
 
   @override
@@ -678,6 +708,17 @@ class _StatCard extends StatelessWidget {
     final appColors = colors(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(16.r),
+        child: _statBody(appColors, isDark),
+      ),
+    );
+  }
+
+  Widget _statBody(AppColors appColors, bool isDark) {
     return Container(
       padding: EdgeInsets.all(14.r),
       decoration: BoxDecoration(
@@ -688,16 +729,27 @@ class _StatCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Container(
-            height: 40.r,
-            width: 40.r,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(12.r),
-              color: appColors.primaryColor!.withValues(
-                alpha: isDark ? 0.18 : 0.12,
+          Row(
+            children: [
+              Container(
+                height: 40.r,
+                width: 40.r,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(12.r),
+                  color: appColors.primaryColor!.withValues(
+                    alpha: isDark ? 0.18 : 0.12,
+                  ),
+                ),
+                child: Icon(icon, color: appColors.primaryColor, size: 22),
               ),
-            ),
-            child: Icon(icon, color: appColors.primaryColor, size: 22),
+              const Spacer(),
+              if (onTap != null)
+                Icon(
+                  Icons.arrow_forward_ios_rounded,
+                  size: 14.sp,
+                  color: appColors.bodyTextSmallColor,
+                ),
+            ],
           ),
           SizedBox(height: 12.h),
           CustomText(
@@ -719,71 +771,283 @@ class _StatCard extends StatelessWidget {
   }
 }
 
-class _QuickActionTile extends StatelessWidget {
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final VoidCallback onTap;
+// ---------------------------------------------------------------------------
+// Dashboard sections
+// ---------------------------------------------------------------------------
 
-  const _QuickActionTile({
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-    required this.onTap,
+class _InactiveNotice extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    final skin = niya(context);
+    return Container(
+      padding: EdgeInsets.all(12.r),
+      decoration: BoxDecoration(
+        color: skin.warning.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(14.r),
+        border: Border.all(color: skin.warning.withValues(alpha: 0.4)),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.info_outline_rounded, color: skin.warning),
+          SizedBox(width: 10.w),
+          Expanded(
+            child: CustomText(
+              title: 'ag_inactive_notice'.tr,
+              fontSize: 12.sp,
+              fontWeight: FontWeight.w600,
+              textColor: colors(context).titleTextColor,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Big "available to withdraw" card at the top of the dashboard.
+class _BalanceHero extends StatelessWidget {
+  final String balance;
+  final String pending;
+  final VoidCallback onWithdraw;
+
+  const _BalanceHero({
+    required this.balance,
+    required this.pending,
+    required this.onWithdraw,
   });
 
   @override
   Widget build(BuildContext context) {
     final appColors = colors(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final primary = appColors.primaryColor ?? const Color(0xFF8E1B32);
 
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(16.r),
-      child: Container(
-        padding: EdgeInsets.all(14.r),
-        decoration: BoxDecoration(
-          color: appColors.accentColor,
-          borderRadius: BorderRadius.circular(16.r),
-          border: Border.all(color: appColors.borderColor!),
+    return Container(
+      padding: EdgeInsets.all(20.r),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(20.r),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [primary, Color.lerp(primary, Colors.black, 0.35)!],
         ),
-        child: Row(
-          children: [
-            Container(
-              height: 44.r,
-              width: 44.r,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(14.r),
-                color: appColors.primaryColor!.withValues(
-                  alpha: isDark ? 0.18 : 0.12,
+        boxShadow: [
+          BoxShadow(
+            color: primary.withValues(alpha: 0.30),
+            blurRadius: 18,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.account_balance_wallet_rounded,
+                color: Colors.white70,
+                size: 18.sp,
+              ),
+              SizedBox(width: 6.w),
+              CustomText(
+                title: 'ag_available_balance'.tr,
+                fontSize: 12.sp,
+                fontWeight: FontWeight.w600,
+                textColor: Colors.white70,
+              ),
+            ],
+          ),
+          SizedBox(height: 8.h),
+          CustomText(
+            title: balance,
+            fontSize: 28.sp,
+            fontWeight: FontWeight.w800,
+            textColor: Colors.white,
+          ),
+          SizedBox(height: 4.h),
+          CustomText(
+            title: '${'ag_pending_approval'.tr}: $pending',
+            fontSize: 12.sp,
+            fontWeight: FontWeight.w500,
+            textColor: Colors.white70,
+          ),
+          SizedBox(height: 16.h),
+          Row(
+            children: [
+              Expanded(
+                child: ElevatedButton.icon(
+                  onPressed: onWithdraw,
+                  icon: const Icon(Icons.arrow_upward_rounded, size: 18),
+                  label: Text('ag_withdraw'.tr),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.white,
+                    foregroundColor: primary,
+                    elevation: 0,
+                    padding: EdgeInsets.symmetric(vertical: 12.h),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12.r),
+                    ),
+                  ),
                 ),
               ),
-              child: Icon(icon, color: appColors.primaryColor),
-            ),
-            SizedBox(width: 12.w),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  CustomText(
-                    title: title,
-                    fontSize: 14.sp,
-                    fontWeight: FontWeight.w700,
-                    textColor: appColors.titleTextColor,
+              SizedBox(width: 10.w),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () => _showAddUserSheet(context),
+                  icon: const Icon(Icons.person_add_alt_1_rounded, size: 18),
+                  label: Text('ag_add_member'.tr),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    side: const BorderSide(color: Colors.white54),
+                    padding: EdgeInsets.symmetric(vertical: 12.h),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12.r),
+                    ),
                   ),
-                  SizedBox(height: 4.h),
-                  CustomText(
-                    title: subtitle,
-                    fontSize: 12.sp,
-                    fontWeight: FontWeight.w500,
-                    textColor: appColors.bodyTextSmallColor,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// "This month / Last 3 months / All time / Custom" strip on the dashboard.
+/// Loads its own figures for the chosen period; each half opens the matching
+/// detail page for that same period.
+class _PeriodStrip extends StatefulWidget {
+  final void Function(AgentStatType type, AgentPeriod period) onOpen;
+
+  const _PeriodStrip({required this.onOpen});
+
+  @override
+  State<_PeriodStrip> createState() => _PeriodStripState();
+}
+
+class _PeriodStripState extends State<_PeriodStrip> {
+  final _repo = AgentAnalyticsRepository();
+  AgentPeriod _period = AgentPeriod.month;
+  AgentAnalytics? _data;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() => _loading = true);
+    try {
+      final d = await _repo.fetch(_period);
+      if (mounted) setState(() => _data = d);
+    } catch (_) {
+      // The strip stays quiet on errors; the dashboard shows its own.
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final appColors = colors(context);
+
+    Widget cell(
+      IconData icon,
+      String value,
+      String label,
+      AgentStatType type,
+    ) =>
+        Expanded(
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12.r),
+            onTap: () => widget.onOpen(type, _period),
+            child: Padding(
+              padding: EdgeInsets.symmetric(vertical: 4.h),
+              child: Row(
+                children: [
+                  Icon(icon, size: 20.sp, color: appColors.primaryColor),
+                  SizedBox(width: 8.w),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        CustomText(
+                          title: value,
+                          fontSize: 14.sp,
+                          fontWeight: FontWeight.w800,
+                          textColor: appColors.titleTextColor,
+                          maxLines: 1,
+                          textOverflow: TextOverflow.ellipsis,
+                        ),
+                        CustomText(
+                          title: label,
+                          fontSize: 11.sp,
+                          fontWeight: FontWeight.w500,
+                          textColor: appColors.bodyTextSmallColor,
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
             ),
-            Icon(Icons.chevron_right, color: appColors.bodyTextSmallColor),
-          ],
-        ),
+          ),
+        );
+
+    return Container(
+      padding: EdgeInsets.fromLTRB(14.w, 10.h, 10.w, 10.h),
+      decoration: BoxDecoration(
+        color: appColors.accentColor,
+        borderRadius: BorderRadius.circular(16.r),
+        border: Border.all(color: appColors.borderColor!),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              AgentPeriodPicker(
+                value: _period,
+                dense: true,
+                onChanged: (p) {
+                  setState(() => _period = p);
+                  _load();
+                },
+              ),
+              const Spacer(),
+              if (_loading)
+                SizedBox(
+                  width: 14.r,
+                  height: 14.r,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: appColors.primaryColor,
+                  ),
+                ),
+            ],
+          ),
+          SizedBox(height: 10.h),
+          Row(
+            children: [
+              cell(
+                Icons.trending_up_rounded,
+                formatEtb(_data?.periodEarned ?? 0),
+                'ag_earned_this_month'.tr,
+                AgentStatType.earned,
+              ),
+              SizedBox(width: 10.w),
+              cell(
+                Icons.person_add_rounded,
+                '${_data?.periodMembers ?? 0}',
+                'ag_new_members'.tr,
+                AgentStatType.members,
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

@@ -10,6 +10,8 @@ import 'package:niya_equb/core/util/logger.dart';
 import 'package:get/get.dart';
 import 'package:niya_equb/features/member/islamic/services/azan_notification_service.dart';
 import 'package:niya_equb/features/member/packages/presentation/screens/equb_detail_screen.dart';
+import 'package:niya_equb/features/member/live_draw/live_draw_screen.dart';
+import 'package:flutter/material.dart' show MaterialPageRoute;
 import 'package:niya_equb/core/service/navigation_service.dart' as nav;
 
 // Notification handle logic moved to main.dart for maximum visibility in killed state
@@ -232,6 +234,13 @@ class NotificationService {
     final type = message.data['type'];
     final id = groupId != null ? int.tryParse(groupId.toString()) : null;
 
+    // "Live draw is starting now": open the live wheel.
+    if (type == 'live_draw') {
+      final sessionId = int.tryParse('${message.data['session_id'] ?? ''}');
+      if (sessionId != null) _openLiveDraw(sessionId);
+      return;
+    }
+
     // Cache active draw state
     if (id != null) {
       if (type == 'equb_draw_started') {
@@ -305,6 +314,11 @@ class NotificationService {
     if (payload != null) {
       try {
         final Map<String, dynamic> data = jsonDecode(payload);
+        if (data['type'] == 'live_draw') {
+          final sessionId = int.tryParse('${data['session_id'] ?? ''}');
+          if (sessionId != null) _openLiveDraw(sessionId);
+          return;
+        }
         final groupId = data['equb_group_id'];
         if (groupId != null) {
           final id = int.tryParse(groupId.toString());
@@ -347,6 +361,18 @@ class NotificationService {
       logger("Error parsing date_time for freshness: $e");
       return true; // Fallback to allowed if parsing fails
     }
+  }
+
+  void _openLiveDraw(int sessionId) async {
+    var retry = 0;
+    while (!nav.NavigationService.splashScreenFinished && retry < 40) {
+      await Future.delayed(const Duration(milliseconds: 300));
+      retry++;
+    }
+    if (!await PreferencesService.isLoggedIn()) return;
+    nav.NavigationService.navigatorKey.currentState?.push(
+      MaterialPageRoute(builder: (_) => LiveDrawScreen(sessionId: sessionId)),
+    );
   }
 
   void _navigateToEqubDetail({

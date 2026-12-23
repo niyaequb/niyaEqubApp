@@ -26,7 +26,7 @@ publish_to: "none" # Remove this line if you wish to publish to pub.dev
 #
 # Bump this on every build you hand out, without exception. A tester on an
 # unknown version is a bug report you cannot act on.
-version: 1.0.1+30
+version: 1.0.1+32
 environment:
   sdk: ^3.10.7
 
@@ -201,6 +201,9 @@ flutter:
   assets:
     - assets/images/
     - assets/images/ibada/
+    # Bank logos for the payment sheet (dashen.png, ethswitch.png). A missing
+    # file falls back to a monogram, so the folder may be empty.
+    - assets/images/banks/
     - assets/lang/
 
   # An image asset can refer to one or more resolution-specific "variants", see
