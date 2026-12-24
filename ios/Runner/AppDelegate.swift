@@ -4,7 +4,7 @@ import Flutter
 import UIKit
 
 @main
-@objc class AppDelegate: FlutterAppDelegate {
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   /// Held here so it lives as long as the app; the channel keeps it too.
   private let headingStream = HeadingStreamHandler()
 
@@ -12,17 +12,23 @@ import UIKit
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
-    GeneratedPluginRegistrant.register(with: self)
+    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  /// UIScene startup (required by the iOS 27 SDK): the Flutter engine is
+  /// created by FlutterSceneDelegate (see UIApplicationSceneManifest in
+  /// Info.plist), after didFinishLaunching. Plugins and our own channels are
+  /// registered here, once that engine exists.
+  func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+    GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
 
     // Qibla compass: CoreLocation's calibrated heading, measured from TRUE
     // north. See HeadingStreamHandler below and
     // lib/features/member/islamic/services/compass_heading.dart.
-    if let registrar = self.registrar(forPlugin: "NiyaHeading") {
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "NiyaHeading") {
       FlutterEventChannel(name: "com.niyaet.ekub/heading", binaryMessenger: registrar.messenger())
         .setStreamHandler(headingStream)
     }
-
-    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 }
 
