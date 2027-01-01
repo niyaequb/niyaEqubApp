@@ -139,7 +139,11 @@ class AzanNotificationService {
     final uri = choice.androidUri;
     if (uri == null) return _builtInAdhan;
 
-    final channelId = 'azan_voice_${choice.voiceId}_v${choice.version}';
+    // The copy's MediaStore id is part of the channel id: a channel's sound is
+    // fixed, so a voice copied in again (see AzanVoices._usableOnAndroid)
+    // needs a new channel, not the old one still pointing at the lost copy.
+    final copyId = Uri.tryParse(uri)?.pathSegments.lastOrNull ?? '0';
+    final channelId = 'azan_voice_${choice.voiceId}_v${choice.version}_$copyId';
     final channelName = 'Azan — ${choice.name}';
     final sound = UriAndroidNotificationSound(uri);
 
@@ -225,6 +229,16 @@ class AzanNotificationService {
     );
 
     await _createChannels();
+
+    // A voice whose sound this install can no longer read (after a reinstall)
+    // crashed the app at the next adhan. Put it right and re-book, so nothing
+    // already booked still points at the lost sound.
+    try {
+      if (await AzanVoices.repairActiveSound()) await rescheduleAll();
+    } catch (e) {
+      _log('could not check the adhan voice — $e');
+    }
+
     await _requestPlatformPermissions();
   }
 
@@ -645,8 +659,18 @@ class AzanNotificationService {
 
   /// Fires the adhan immediately, so the user can hear what they signed up for
   /// before trusting it at 5am.
-  static Future<void> previewAzan({String? prayerLabel}) async {
-    final soundEnabled = await IslamicPrefs.isAzanSoundEnabled();
+  ///
+  /// Always plays the sound, even when "Play the adhan" is off: the button is
+  /// called Preview the azan, and a silent banner made it look broken.
+  ///
+  /// Returns false when notifications are blocked for the app, so the screen
+  /// can say so instead of appearing to do nothing.
+  static Future<bool> previewAzan({String? prayerLabel}) async {
+    if (!await _notificationsAllowed()) {
+      _log('preview skipped: notifications are not allowed');
+      return false;
+    }
+
     final vibrate = await IslamicPrefs.isVibrateEnabled();
     final adhan = await _adhanSound(_plugin);
     // The preview obeys the chosen length too, so it is exactly what the
@@ -661,24 +685,51 @@ class AzanNotificationService {
           : 'This is how the $prayerLabel notification will appear.',
       notificationDetails: NotificationDetails(
         android: AndroidNotificationDetails(
-          soundEnabled ? adhan.channelId : azanSilentChannelId,
+          adhan.channelId,
           adhan.channelName,
           importance: Importance.max,
           priority: Priority.high,
-          playSound: soundEnabled,
-          sound: soundEnabled ? adhan.android : null,
+          playSound: true,
+          sound: adhan.android,
           audioAttributesUsage: AudioAttributesUsage.alarm,
           enableVibration: vibrate,
-          timeoutAfter: soundEnabled ? _limitMs(playSeconds) : null,
+          timeoutAfter: _limitMs(playSeconds),
         ),
         iOS: DarwinNotificationDetails(
           presentAlert: true,
-          presentSound: soundEnabled,
-          sound: soundEnabled ? adhan.ios : null,
+          presentSound: true,
+          sound: adhan.ios,
         ),
       ),
       payload: jsonEncode({'type': 'azan_preview'}),
     );
+    return true;
+  }
+
+  /// Whether this app may show notifications. On iPhone this also asks, the
+  /// first time, if the member has not answered the permission prompt yet.
+  static Future<bool> _notificationsAllowed() async {
+    try {
+      if (Platform.isIOS) {
+        final granted = await _plugin
+            .resolvePlatformSpecificImplementation<
+              IOSFlutterLocalNotificationsPlugin
+            >()
+            ?.requestPermissions(alert: true, badge: true, sound: true);
+        return granted ?? true;
+      }
+      if (Platform.isAndroid) {
+        final enabled = await _plugin
+            .resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin
+            >()
+            ?.areNotificationsEnabled();
+        return enabled ?? true;
+      }
+    } catch (e) {
+      _log('could not check notification permission — $e');
+    }
+    return true;
   }
 
   /// Arms the mosque-mode silence windows alongside the azan alarms.

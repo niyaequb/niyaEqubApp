@@ -390,7 +390,21 @@ class PrayerSettingsScreen extends StatelessWidget {
         SizedBox(
           width: double.infinity,
           child: OutlinedButton.icon(
-            onPressed: () => AzanNotificationService.previewAzan(),
+            onPressed: () async {
+              final shown = await AzanNotificationService.previewAzan();
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    shown
+                        ? 'preview_azan_playing'.tr
+                        : 'preview_azan_blocked'.tr,
+                    style: TextStyle(fontSize: 11.5.sp),
+                  ),
+                  duration: const Duration(seconds: 5),
+                ),
+              );
+            },
             icon: Icon(Icons.volume_up_rounded, size: 17.sp),
             label: Text(
               'preview_azan'.tr,

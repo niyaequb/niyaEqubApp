@@ -363,8 +363,77 @@ class AzanVoices {
       iosSound: record['iosSound'] as String?,
     );
 
-    if (Platform.isAndroid && choice.androidUri != null) return choice;
+    if (Platform.isAndroid && choice.androidUri != null) {
+      return _usableOnAndroid(choice, record);
+    }
     if (Platform.isIOS && choice.iosSound != null) return choice;
+    return null;
+  }
+
+  /// Checks the chosen voice's sound before it is used, and puts it right
+  /// when it can't be read any more. Call on app start: returns true when it
+  /// changed the sound, so the adhans already booked must be booked again.
+  static Future<bool> repairActiveSound() async {
+    if (!Platform.isAndroid) return false;
+    final id = await IslamicPrefs.getAzanVoiceId();
+    if (id == builtInId) return false;
+    final before = (await IslamicPrefs.getAzanVoiceSound(id))?['androidUri'];
+    final after = (await activeSound())?.androidUri;
+    return before != after;
+  }
+
+  /// The saved content:// address is only safe if this install can read it.
+  ///
+  /// After a reinstall, Android's backup restores the saved address, but the
+  /// copy in Notifications/ belongs to the old install. Posting an adhan with
+  /// it then threw inside the notification receiver and closed the app (crash
+  /// of 21 Dec 2026). So: still readable, use it. Not readable, copy the
+  /// downloaded file in again and use the new address. No downloaded file,
+  /// go back to the built-in adhan; the member can pick the voice again.
+  static Future<AzanSoundChoice?> _usableOnAndroid(
+    AzanSoundChoice choice,
+    Map<String, dynamic> record,
+  ) async {
+    bool? readable;
+    try {
+      readable = await _android.invokeMethod<bool>('canUse', {
+        'uri': choice.androidUri,
+      });
+    } catch (_) {
+      // No activity here (background isolate): cannot check, so keep the
+      // choice. Booking happens in the foreground, where it is checked.
+      return choice;
+    }
+
+    if (readable == true) return choice;
+
+    final path = record['path'] as String?;
+    if (path != null && await File(path).exists()) {
+      try {
+        final uri = await _android.invokeMethod<String>('publish', {
+          'path': path,
+          'fileName': File(path).uri.pathSegments.last,
+          'title': choice.name,
+        });
+        if (uri != null && uri.isNotEmpty) {
+          await IslamicPrefs.setAzanVoiceSound(choice.voiceId, {
+            ...record,
+            'androidUri': uri,
+          });
+          return AzanSoundChoice(
+            voiceId: choice.voiceId,
+            name: choice.name,
+            version: choice.version,
+            androidUri: uri,
+          );
+        }
+      } catch (_) {
+        // Fall through to the built-in adhan.
+      }
+    }
+
+    await IslamicPrefs.setAzanVoiceSound(choice.voiceId, null);
+    await IslamicPrefs.setAzanVoiceId(builtInId);
     return null;
   }
 }

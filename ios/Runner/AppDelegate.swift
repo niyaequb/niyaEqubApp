@@ -2,6 +2,7 @@ import CoreLocation
 import CoreMotion
 import Flutter
 import UIKit
+import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -12,6 +13,10 @@ import UIKit
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    // iOS only shows a notification while the app is open (the azan preview,
+    // an adhan that fires while the member is in the app) when a delegate is
+    // set. FlutterAppDelegate passes these calls on to the plugins.
+    UNUserNotificationCenter.current().delegate = self as? UNUserNotificationCenterDelegate
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
